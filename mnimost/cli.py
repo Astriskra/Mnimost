@@ -30,9 +30,11 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if args.program.endswith(".wasm"):
         from .wasm_frontend import compile_wasm_file
 
-        prog = compile_wasm_file(args.program)
+        prog = compile_wasm_file(
+            args.program, entry_name=getattr(args, "entry", None), ram_size=getattr(args, "ram_size", None)
+        )
     else:
-        prog = compile_file(args.program)
+        prog = compile_file(args.program, ram_size=getattr(args, "ram_size", None))
     os.makedirs(args.output, exist_ok=True)
     model, tok, layout, circuit, meta = synthesize(prog, dtype=args.dtype, out_dir=args.output)
     print(
@@ -116,10 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mnimost", description="Compile Python programs into LlamaForCausalLM weights")
     sub = p.add_subparsers(dest="command", required=True)
 
-    c = sub.add_parser("compile", help="compile a restricted Python program into a model directory")
-    c.add_argument("program", help="path to .py program")
+    c = sub.add_parser("compile", help="compile a restricted Python or wasm program into a model directory")
+    c.add_argument("program", help="path to .py or .wasm program")
     c.add_argument("-o", "--output", required=True, help="output model directory")
     c.add_argument("--dtype", choices=["float16", "float32", "bfloat16"], default="float32")
+    c.add_argument("--entry", default=None, help="exported wasm function name (default: first public export)")
+    c.add_argument("--ram-size", type=int, default=None, help="RAM window size in bytes (power of two)")
     c.set_defaults(func=cmd_compile)
 
     r = sub.add_parser("run", help="run a compiled model greedily and print its return value")

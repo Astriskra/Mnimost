@@ -4,9 +4,12 @@ Deterministic **program-in-weights** compiler: restricted imperative Python
 programs are lowered to a CFG IR and synthesized directly into standard
 Hugging Face `LlamaForCausalLM` weights (`model.safetensors`, `config.json`,
 `tokenizer.json`). Autoregressive greedy generation acts as the clock; state
-lives in the KV cache as dual-rail residual values, registers/RAM are read via
-RoPE content-addressable + recency attention, and arithmetic/control flow run
-in layered SwiGLU MLPs.
+lives in the KV cache as dual-rail residual values. Registers are read via
+RoPE slot/parity content matching plus a recency tie-breaker; value RAM is
+read through an MLP MUX tree, and arithmetic/control flow run in layered
+SwiGLU MLPs. (`attention.RamHeadSpec` is a standalone content-addressed RAM
+attention primitive exercised by the attention tests, not wired into the
+compiler's machine RAM.)
 
 ## Install
 
@@ -24,9 +27,13 @@ mnimost export-ollama model_dir --name my_prog
 ```
 
 `compile` supports a restricted Python subset: `u8` integers, `bool`,
-fixed-size arrays (`a = [0] * N`), `+ - & | ^`, shifts by constants,
-`== != < <= > >=`, `if/elif/else`, `while`, `return`, and array
-`LOAD`/`STORE`.
+fixed-size arrays (`a = [0] * N`, `a = [1, 2, 3]`, `a = [v] * N` for a
+positive constant N; initializers are emitted into RAM), `+ - * & | ^`,
+boolean `and`/`or`/`not` and `True`/`False` (lowered to `AND`/`OR`/`XOR`),
+shifts by constants, `== != < <= > >=`, `if/elif/else`, `while`, `break`,
+`continue`, `return`, and array `LOAD`/`STORE`. `u8` multiplication is lowered
+to a shift-add loop. `print(...)` call statements are accepted as no-ops;
+other calls and `while`-`else` are rejected.
 
 ## Architecture
 
@@ -38,10 +45,16 @@ fixed-size arrays (`a = [0] * N`), `+ - & | ^`, shifts by constants,
   `ADD`/`SUB` use a 3-round Kogge-Stone parallel-prefix carry network.
 - **Frame tokens**: each frame is `S` nibble tokens tagged `(slot, parity,
   nibble)`; each token embedding encodes slot one-hot, parity, target parity,
-  and 4 nibble bits, along with constant rails.
-- **RoPE memory**: attention heads match slot/parity (or RAM address + valid
-  write tag) on slow RoPE pairs and use a moderately slow pair rotated 90° for
-  linear recency decay, so the latest matching token wins.
+  and 4 nibble bits, along with constant rails. The PC is 16 bits (four PC
+  nibble slots, `HALT = 0xFFFF`, IR `halt_pc` mapped to `0xFFFF`).
+- **RoPE registers**: attention heads match slot/parity on slow RoPE pairs
+  and use two recency pairs rotated 90° — a fine pair (pair 4, inv_freq 1e-3)
+  plus a slower coarse pair (pair 5, inv_freq ~1.78e-4). The coarse term keeps
+  the latest match ordered over a much longer context (monotonic to ~8835
+  tokens, zero-crossing ~17670 tokens) than the fine pair alone (~1571 tokens),
+  extending safe long-loop operation to hundreds/thousands of cycles.
+- **Machine RAM**: reads are a log2(M)-level MUX tree over the RAM frame slots;
+  writes use per-word write-enable equality and MUX writeback.
 - **Llama stack**: `bias=False` everywhere, unit RMSNorm weights, SiLU SwiGLU
   MLP, HF split-half RoPE (`rotate_half`), eager attention, standard
   `LlamaForCausalLM` state dict.
@@ -79,14 +92,14 @@ prog = compile_wasm_file("work.wasm", entry_name="work")
 model, tok, layout, circuit, meta = synthesize(prog, dtype="float32")
 ```
 
-`mnimost compile program.wasm -o model_dir` also auto-detects `.wasm` inputs.
+`mnimost compile program.wasm -o model_dir [--entry NAME] [--ram-size N]`
+also auto-detects `.wasm` inputs.
 Linear memory maps through its low address bits into the compiler's
 power-of-two RAM window (`ram_size`, inferred from active data segments);
 static data segments are preloaded into the initial frame. Host arguments are
 passed as the low byte of each i32 parameter (high bytes start zero), and the
-return value is the low byte of the i32 result. Because the weight machine's
-PC is currently 8-bit, lowered entry functions must stay under 255 IR
-instructions.
+return value is the low byte of the i32 result. The weight machine uses a
+16-bit PC, so lowered entry functions can contain up to 65534 IR instructions.
 
 The clang verification test compiles C with
 `clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--global-base=0

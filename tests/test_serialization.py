@@ -72,7 +72,7 @@ def add(a, b):
             do_sample=False,
             temperature=0.0,
             eos_token_id=1,
-            pad_token_id=1,
+            pad_token_id=2,
             use_cache=True,
         )
     assert out[0, len(prompt) :].tolist() == gen1

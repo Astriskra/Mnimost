@@ -46,8 +46,8 @@ class Program:
     def __post_init__(self) -> None:
         self.halt_pc = len(self.code)
         if self.num_slots == 0:
-            # 2 nibble slots per 8-bit register, 2 for PC, 2 for memory write
-            self.num_slots = 2 * (self.num_regs + 1) + 2
+            # 4 nibble slots for 16-bit PC, 2 per register, 2 per RAM byte.
+            self.num_slots = 4 + 2 * self.num_regs + 2 * self.ram_size
 
     @property
     def num_blocks(self) -> int:

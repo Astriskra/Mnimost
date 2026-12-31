@@ -4,10 +4,12 @@
 #
 """RoPE content-addressable and recency-ordered attention primitives.
 
-The machine reads registers from the previous (or current) cycle by matching
-``slot_id + parity`` and using a slow RoPE dimension as a strictly monotonic
-recency tie-breaker.  RAM is read by matching a write token's address and
-recency.  The geometric construction below was verified against HF's
+The compiler reads machine registers from the previous (or current) cycle by
+matching ``slot_id + parity`` and using a slow RoPE dimension as a strictly
+monotonic recency tie-breaker.  The compiler's machine RAM is read through an
+MLP MUX tree; ``RamHeadSpec`` is a standalone attention-head implementation of
+content-addressed RAM used by the attention tests (write tokens + recency).
+The geometric construction below was verified against HF's
 ``apply_rotary_pos_emb``: with ``q = (0, A)`` and ``k = (A, 0)`` on a RoPE pair,
 the dot product is ``-A^2 sin(Delta * inv_freq)`` (strictly decreasing in Delta
 for small positive Delta), so the most recent match wins.
@@ -26,7 +28,9 @@ import math
 import torch
 
 
-# Pair indices (0-based within a head's RoPE pairs) used by the compiler.
+# Defaults for head_dim=64 primitives (standalone tests / RamHeadSpec).
+# The compiler uses head_dim=16 and overrides these with SMALL_CONTENT_DIMS
+# ([6, 7]), fine recency pair 4, and coarse recency pair 5 in compiler.py.
 # For head_dim=64 and rope_theta=1e6, inv_freq[16] = 1e-3 and indices >=20
 # have inv_freq <= 1.8e-4, so over 1000 tokens the content cosine stays >0.98.
 CONTENT_PAIR_START = 20
@@ -112,30 +116,65 @@ def build_attention_matrix(
     return q.float(), k.float(), v.float(), o.float()
 
 
+def recency_logit(
+    delta: int | float,
+    *,
+    head_dim: int,
+    rope_theta: float,
+    recency_pairs: Sequence[tuple[int, float]],
+) -> float:
+    """Unscaled Q.K recency contribution at token distance ``delta``.
+
+    Each ``(pair, amp)`` contributes ``-amp^2 * sin(delta * inv_freq[pair])``.
+    With two pairs (fine + coarse), the coarse term remains strictly
+    decreasing over a much longer context than the fine pair alone.
+    """
+
+    inv = [1.0 / (rope_theta ** (2 * i / head_dim)) for i in range(head_dim // 2)]
+    return sum(-(amp**2) * math.sin(float(delta) * inv[pair]) for pair, amp in recency_pairs)
+
+
 def min_attention_margin(
     *,
     head_dim: int,
     rope_theta: float,
     content_pairs: Sequence[int],
-    recency_pair: int,
+    recency_pair: int | None = None,
     content_amp: float,
-    recency_amp: float,
+    recency_amp: float | None = None,
     max_context: int,
     slots_per_cycle: int,
+    recency_pairs: Sequence[tuple[int, float]] | None = None,
 ) -> dict[str, float]:
     """Report analytical logit margins used to validate a model configuration."""
 
     inv = [1.0 / (rope_theta ** (2 * i / head_dim)) for i in range(head_dim // 2)]
     scale = 1.0 / math.sqrt(head_dim)
-    rec = recency_amp * recency_amp * inv[recency_pair] * scale
+    pairs = list(recency_pairs or [])
+    if recency_pair is not None and recency_amp is not None:
+        pairs = [(recency_pair, recency_amp)] + pairs
+    if not pairs:
+        raise ValueError("at least one recency pair is required")
+    # Local slope of the recency logit near delta=0.
+    rec = sum((amp**2) * inv[pair] for pair, amp in pairs) * scale
     content_match = len(content_pairs) * (content_amp**2) * scale * math.cos(
         max_context * max(inv[i] for i in content_pairs)
+    )
+    # Worst-case minimum recency penalty over a matching candidate at the
+    # largest distance; using the minimum keeps the estimate conservative when
+    # a single fast pair's sine has already turned over.
+    max_drop = min(
+        -(sum((amp**2) * math.sin(max_context * inv[pair]) for pair, amp in pairs)) * scale,
+        rec * max_context * 0.5,
     )
     return {
         "per_token_recency_logit": rec,
         "consecutive_cycle_gap": rec * slots_per_cycle,
         "content_match_logit": content_match,
-        "max_recency_drop": rec * max_context,
+        "max_recency_drop": max_drop,
+        "recency_logit_at_max_context": sum(
+            -(amp**2) * math.sin(max_context * inv[pair]) for pair, amp in pairs
+        ) * scale,
     }
 
 # ---------------------------------------------------------------------------
@@ -159,6 +198,9 @@ class ReadHeadSpec:
     recency_pair: int = RECENCY_PAIR
     content_amp: float = CONTENT_AMP
     recency_amp: float = RECENCY_AMP
+    # Additional slower pairs summed into the recency tie-breaker.  The
+    # compiler uses pair 4 (fine) plus pair 5 (coarse) for head_dim=16.
+    extra_recency_pairs: Sequence[tuple[int, float]] = ()
 
     def build(self, q, k, v, o, *, hidden_size: int, head_dim: int, rms: float) -> None:
         """Fill q/k/v/o matrices for this head."""
@@ -210,10 +252,11 @@ class ReadHeadSpec:
         # K encodes token parity: +A if par=0 else -A = A*((1-par)-par)
         k[base + par_dim, pos_c] += -A / rms
         k[base + par_dim, neg_c] += +A / rms
-        # recency pair: Q second coordinate=Ar, K first coordinate=Ar
-        rp = self.recency_pair
-        q[base + rp + head_dim // 2, self.const_channel] += self.recency_amp / rms
-        k[base + rp, self.const_channel] += self.recency_amp / rms
+        # recency pairs: Q second coordinate=Ar, K first coordinate=Ar
+        recency = [(self.recency_pair, self.recency_amp), *self.extra_recency_pairs]
+        for rp, amp in recency:
+            q[base + rp + head_dim // 2, self.const_channel] += amp / rms
+            k[base + rp, self.const_channel] += amp / rms
         # V: value bits from token embedding (pos rail) -> head dims 0..3
         for b, chan in enumerate(self.value_feature_channels):
             v[base + b, chan] += 1.0 / rms
@@ -247,6 +290,7 @@ class RamHeadSpec:
     recency_pair: int = RECENCY_PAIR
     content_amp: float = CONTENT_AMP
     recency_amp: float = RECENCY_AMP
+    extra_recency_pairs: Sequence[tuple[int, float]] = ()
 
     def build(self, q, k, v, o, *, hidden_size: int, head_dim: int, rms: float) -> None:
         base = self.head * head_dim
@@ -278,10 +322,11 @@ class RamHeadSpec:
         # valid/real-write feature: Q constant +A, K valid bit +A
         q[base + valid_dim, self.query_const_channel] += A / rms
         k[base + valid_dim, self.valid_channel] += A / rms
-        # recency
-        rp = self.recency_pair
-        q[base + rp + head_dim // 2, self.query_const_channel] += self.recency_amp / rms
-        k[base + rp, self.query_const_channel] += self.recency_amp / rms
+        # recency (fine + coarse)
+        recency = [(self.recency_pair, self.recency_amp), *self.extra_recency_pairs]
+        for rp, amp in recency:
+            q[base + rp + head_dim // 2, self.query_const_channel] += amp / rms
+            k[base + rp, self.query_const_channel] += amp / rms
         for b, chan in enumerate(self.value_feature_channels):
             v[base + b, chan] += 1.0 / rms
         for b, out_pos in enumerate(self.output_channels):

@@ -23,6 +23,7 @@ result.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
@@ -416,6 +417,8 @@ class WasmLowerer:
         self.label_patches: list[tuple[int, str, int | None]] = []  # (instr idx, field, label)
         self._label_id = 0
         self.stack: list[_Val] = []
+        self._const_prologue: list[Instr] = []
+        self._in_body = False
         self.local_regs: list[tuple[int, int, int, int]] = []
         self.global_regs: dict[int, tuple[int, int, int, int]] = {}
         self.params = list(self.ftype.params)
@@ -558,9 +561,14 @@ class WasmLowerer:
         if v in self.bc:
             return self.bc[v]
         r = self.new_reg(f"const{v}")
-        self.emit("CONST", r, v)
-        if getattr(self, "_cache_all_consts", False):
-            self.bc[v] = r
+        ins = Instr("CONST", r, v)
+        if self._in_body:
+            # First use may be inside a loop/branch; hoist to entry so the
+            # definition dominates every use of this cached constant.
+            self._const_prologue.append(ins)
+        else:
+            self.code.append(ins)
+        self.bc[v] = r
         return r
 
     def _val_const(self, value: int) -> _Val:
@@ -1156,6 +1164,7 @@ class WasmLowerer:
 
     # --------------------------------------------------------------- finish
     def finish(self) -> Program:
+        self._in_body = True
         self._compile_nodes(self.func.body)
         if self.ftype.results:
             if self.stack:
@@ -1176,9 +1185,19 @@ class WasmLowerer:
                 raise WasmError("unresolved JMP target")
             if ins.op == "BR_IF" and (not isinstance(ins.b, int) or not isinstance(ins.c, int)):
                 raise WasmError("unresolved BR_IF target")
-        if len(code) >= 255:
+        prologue = self._const_prologue
+        if prologue:
+            shift = len(prologue)
+            for ins in code:
+                if ins.op == "JMP":
+                    ins.a = int(ins.a) + shift
+                elif ins.op == "BR_IF":
+                    ins.b = int(ins.b) + shift
+                    ins.c = int(ins.c) + shift
+            code = prologue + code
+        if len(code) >= 65535:
             raise WasmError(
-                f"lowered program has {len(code)} IR instructions; the weight machine's 8-bit PC supports <255. "
+                f"lowered program has {len(code)} IR instructions; the weight machine's 16-bit PC supports <65535. "
                 "Compile a smaller C/Rust entry function or avoid unrolled code."
             )
         # Preload active data segments into the RAM window (low address bits).
@@ -1252,5 +1271,5 @@ def compile_wasm_file(path: str, *, entry_name: str | None = None, name: str | N
     with open(path, "rb") as f:
         data = f.read()
     if name is None:
-        name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        name = os.path.splitext(os.path.basename(path))[0]
     return compile_wasm(data, entry_name=entry_name, name=name, ram_size=ram_size)

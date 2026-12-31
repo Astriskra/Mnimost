@@ -7,14 +7,32 @@
 from __future__ import annotations
 
 import ast
+import os
 from dataclasses import dataclass
-from typing import Callable
 
 from .ir import Instr, Program, allocate_registers
 
 
 class CompileError(ValueError):
     pass
+
+
+
+def _list_elements(v: ast.AST) -> list[ast.AST] | None:
+    """Return the elements of a list or positive-constant [..] * N initializer."""
+    if isinstance(v, ast.List):
+        return list(v.elts)
+    if (
+        isinstance(v, ast.BinOp)
+        and isinstance(v.op, ast.Mult)
+        and isinstance(v.left, ast.List)
+        and isinstance(v.right, ast.Constant)
+        and isinstance(v.right.value, int)
+        and not isinstance(v.right.value, bool)
+        and v.right.value > 0
+    ):
+        return list(v.left.elts) * int(v.right.value)
+    return None
 
 
 @dataclass
@@ -39,6 +57,7 @@ class Lowerer:
         self.ram_size = ram_size
         self.num_regs = 0
         self.input_regs: list[int] = []
+        self.loop_stack: list[dict] = []
 
     def new_reg(self, name: str) -> int:
         r = self.num_regs
@@ -68,22 +87,29 @@ class Lowerer:
     # --------------------------------------------------------------- expressions
     def expr(self, node: ast.AST) -> int:
         if isinstance(node, ast.Constant):
-            if not isinstance(node.value, int) or isinstance(node.value, bool):
+            if isinstance(node.value, bool):
+                value = int(node.value)
+            elif isinstance(node.value, int):
+                value = int(node.value)
+            else:
                 raise CompileError("only integer constants are supported")
             r = self.tmp("c")
             # use small direct constant helper: CONST dst=a
-            self.code.append(Instr("CONST", r, int(node.value) & 0xFF))
+            self.code.append(Instr("CONST", r, value & 0xFF))
             return r
         if isinstance(node, ast.Name):
             if node.id not in self.name_to_reg:
                 raise CompileError(f"unknown variable {node.id!r}")
             return self.name_to_reg[node.id]
         if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mult):
+                a = self.expr(node.left)
+                b = self.expr(node.right)
+                return self._emit_mul(a, b)
             if isinstance(node.op, (ast.RShift, ast.LShift)):
-                if not (isinstance(node.right, ast.Constant) and isinstance(node.right.value, int)):
+                if not (isinstance(node.right, ast.Constant) and isinstance(node.right.value, int)
+                        and not isinstance(node.right.value, bool)):
                     raise CompileError("shift amount must be an integer constant")
-                if not isinstance(node.left, ast.Name):
-                    raise CompileError("shift lhs must be a variable")
                 a = self.expr(node.left)
                 r = self.tmp("shift")
                 op = "SHR" if isinstance(node.op, ast.RShift) else "SHL"
@@ -106,6 +132,22 @@ class Lowerer:
             r = self.tmp("neg")
             self.code.append(Instr("SUB", r, z, a))
             return r
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            a = self.expr(node.operand)
+            one = self.tmp("one")
+            self.code.append(Instr("CONST", one, 1))
+            r = self.tmp("not")
+            self.code.append(Instr("XOR", r, a, one))
+            return r
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            vals = [self.expr(v) for v in node.values]
+            op = "AND" if isinstance(node.op, ast.And) else "OR"
+            acc = vals[0]
+            for v in vals[1:]:
+                r = self.tmp("bool")
+                self.code.append(Instr(op, r, acc, v))
+                acc = r
+            return acc
         if isinstance(node, ast.Compare):
             if len(node.ops) != 1 or len(node.comparators) != 1:
                 raise CompileError("only single comparisons are supported")
@@ -156,6 +198,47 @@ class Lowerer:
             return r
         raise CompileError(f"unsupported expression {type(node).__name__}")
 
+    def _emit_mul(self, a: int, b: int) -> int:
+        """Lower u8 multiplication to a shift-add loop; returns product (mod 256)."""
+        acc = self.tmp("mul_acc")
+        self.emit(Instr("CONST", acc, 0))
+        m = self.tmp("mul_m")
+        self.emit(Instr("MOV", m, a))
+        n = self.tmp("mul_n")
+        self.emit(Instr("MOV", n, b))
+        zero = self.tmp("mul_zero")
+        self.emit(Instr("CONST", zero, 0))
+        one = self.tmp("mul_one")
+        self.emit(Instr("CONST", one, 1))
+        loop_start = len(self.code)
+        is_zero = self.tmp("mul_nz")
+        self.emit(Instr("CMP_EQ", is_zero, n, zero))
+        br_exit = len(self.code)
+        self.code.append(Instr("BR_IF", None, is_zero, 0, 0))
+        body_start = len(self.code)
+        low = self.tmp("mul_low")
+        self.emit(Instr("AND", low, n, one))
+        br_add = len(self.code)
+        self.code.append(Instr("BR_IF", None, low, 0, 0))
+        add_start = len(self.code)
+        added = self.tmp("mul_add")
+        self.emit(Instr("ADD", added, acc, m))
+        self.emit(Instr("MOV", acc, added))
+        after_add = len(self.code)
+        self.code[br_add].b = add_start
+        self.code[br_add].c = after_add
+        sl = self.tmp("mul_sl")
+        self.emit(Instr("SHL", sl, m, 1))
+        self.emit(Instr("MOV", m, sl))
+        sr = self.tmp("mul_sr")
+        self.emit(Instr("SHR", sr, n, 1))
+        self.emit(Instr("MOV", n, sr))
+        self.emit(Instr("JMP", None, loop_start))
+        exit_pc = len(self.code)
+        self.code[br_exit].b = exit_pc  # n == 0 -> exit
+        self.code[br_exit].c = body_start  # n != 0 -> body
+        return acc
+
     # --------------------------------------------------------------- statements
     def cond(self, node: ast.AST) -> int:
         r = self.expr(node)
@@ -174,12 +257,23 @@ class Lowerer:
             if isinstance(tgt, ast.Name):
                 if node.value is None:
                     raise CompileError("missing value")
-                # Array allocation statements (e.g. a = [0] * 4) were already
-                # assigned a RAM region during source discovery.
+                # Array allocation statements were assigned a RAM region
+                # during source discovery; emit their non-zero elements.
                 if tgt.id in self.arrays and isinstance(node.value, (ast.List, ast.BinOp)):
-                    v = node.value
-                    if isinstance(v, ast.List) or (isinstance(v, ast.BinOp) and isinstance(v.left, ast.List)):
-                        return
+                    elements = _list_elements(node.value)
+                    if elements is None:
+                        raise CompileError("array initializer must be a list or [value] * positive_constant")
+                    base, size = self.arrays[tgt.id]
+                    if len(elements) != size:
+                        raise CompileError(f"array {tgt.id!r} initializer size mismatch")
+                    for i, elt in enumerate(elements):
+                        if isinstance(elt, ast.Constant) and elt.value == 0 and not isinstance(elt.value, bool):
+                            continue  # RAM starts zero-initialized
+                        val = self.expr(elt)
+                        addr = self.tmp("inita")
+                        self.emit(Instr("CONST", addr, base + i))
+                        self.emit(Instr("STORE", None, addr, val))
+                    return
                 val = self.expr(node.value)
                 dst = self.name_to_reg.get(tgt.id)
                 if dst is None:
@@ -205,6 +299,10 @@ class Lowerer:
             a = self.name_to_reg.get(node.target.id)
             if a is None:
                 raise CompileError(f"unknown variable {node.target.id!r}")
+            if isinstance(node.op, ast.Mult):
+                r = self._emit_mul(a, rhs)
+                self.emit(Instr("MOV", a, r))
+                return
             r = self.tmp("aug")
             ops = {ast.Add: "ADD", ast.Sub: "SUB", ast.BitAnd: "AND",
                    ast.BitOr: "OR", ast.BitXor: "XOR"}
@@ -215,8 +313,11 @@ class Lowerer:
                     return
             raise CompileError("unsupported augmented assignment")
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            # optional print(...) is a no-op for state (output trace is optional)
-            return
+            func = node.value.func
+            if isinstance(func, ast.Name) and func.id == "print":
+                # print(...) is a no-op for machine state.
+                return
+            raise CompileError("only print(...) call statements are supported")
         if isinstance(node, ast.Pass):
             return
         if isinstance(node, ast.If):
@@ -236,17 +337,32 @@ class Lowerer:
             self.code[br].c = else_pc if node.orelse else end_pc  # false -> else/end
             return
         if isinstance(node, ast.While):
+            if node.orelse:
+                raise CompileError("while-else is not supported")
             loop_start = len(self.code)
+            self.loop_stack.append({"continue": loop_start, "breaks": []})
             c = self.cond(node.test)
             br = len(self.code)
             self.code.append(Instr("BR_IF", None, c, 0, 0))
             self.stmts(node.body)
             self.code.append(Instr("JMP", None, loop_start))
             end_pc = len(self.code)
-            self.code[br].b = loop_start + (br - loop_start) + 1  # body start
-            # re-evaluate: body starts at br+1
+            loop = self.loop_stack.pop()
+            for idx in loop["breaks"]:
+                self.code[idx].a = end_pc
             self.code[br].b = br + 1
             self.code[br].c = end_pc
+            return
+        if isinstance(node, ast.Break):
+            if not self.loop_stack:
+                raise CompileError("break outside loop")
+            idx = self.emit(Instr("JMP", None, 0))
+            self.loop_stack[-1]["breaks"].append(idx)
+            return
+        if isinstance(node, ast.Continue):
+            if not self.loop_stack:
+                raise CompileError("continue outside loop")
+            self.emit(Instr("JMP", None, self.loop_stack[-1]["continue"]))
             return
         if isinstance(node, ast.Return):
             if node.value is None:
@@ -273,18 +389,15 @@ def compile_source(source: str, *, name: str = "program", ram_size: int | None =
     for n in ast.walk(fn_node):
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
             v = n.value
-            size = None
-            if isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult) and isinstance(v.left, ast.List):
-                size = len(v.left.elts)
-                if isinstance(v.right, ast.Constant) and isinstance(v.right.value, int):
-                    size *= int(v.right.value)
-                elif isinstance(v.left, ast.List):
-                    # [0]*N form handled above
-                    pass
-            elif isinstance(v, ast.List):
-                size = len(v.elts)
-            if size is not None:
-                arrays[n.targets[0].id] = size
+            if isinstance(v, ast.List) or (
+                isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult) and isinstance(v.left, ast.List)
+            ):
+                elements = _list_elements(v)
+                if elements is None:
+                    raise CompileError(
+                        "array size must be a positive integer constant: use a = [0] * N"
+                    )
+                arrays[n.targets[0].id] = len(elements)
     args = [a.arg for a in fn_node.args.args]
     need_ram = sum(arrays.values())
     if ram_size is None:
@@ -324,4 +437,5 @@ def compile_source(source: str, *, name: str = "program", ram_size: int | None =
 def compile_file(path: str, *, ram_size: int | None = None) -> Program:
     with open(path, "r", encoding="utf-8") as f:
         src = f.read()
-    return compile_source(src, name=path.rsplit("/", 1)[-1].rsplit(".", 1)[0], ram_size=ram_size)
+    name = os.path.splitext(os.path.basename(path))[0]
+    return compile_source(src, name=name, ram_size=ram_size)

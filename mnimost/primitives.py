@@ -21,10 +21,11 @@ A single SwiGLU hidden unit computes
 
 and is used as an approximate boolean threshold gate.  With scale C, a linear
 form whose true inputs have margin >= 0.5 (in units of C) produces ~1 when
-true and ~0 when false; C=24 puts the error at ~6e-6 in float32 and remains
-comfortably inside fp16's dynamic range.  Outputs are linear combinations of
-such threshold gates in down_proj, which lets one MLP compute multi-bit
-functions such as ADD, SUB, CMP_LT and MUX without intermediate layers.
+true and ~0 when false.  ``DEFAULT_SCALE = 32.0`` gives extra fp16 margin;
+threshold-gate verification lives in ``tests/test_gates.py``.  Outputs are
+linear combinations of such threshold gates in down_proj, which lets one MLP
+compute multi-bit functions such as ADD, SUB, CMP_LT and MUX without
+intermediate layers.
 """
 
 from __future__ import annotations
@@ -330,7 +331,7 @@ class MLPBuilder:
 
 
 class BooleanMLP:
-    """A convenience wrapper that performs a small gate/alu computation in one MLP."""
+    """Reference/test helper for a single-MLP gate computation (not used by the compiler)."""
 
     def __init__(self, hidden_size: int, input_pairs: Sequence[int], *, scale: float = DEFAULT_SCALE):
         inputs = {}
@@ -533,7 +534,7 @@ def ripple_add(
     need_carry: bool = True,
     a_neg: bool = False,
 ) -> tuple[list[str], str | None]:
-    """Ripple-carry add over saturating gate stages.
+    """Ripple-carry add over saturating gate stages (reference/test helper; the compiler uses Kogge-Stone).
 
     Returns (sum bit names, final carry name).  One stage per bit, all gates
     in a stage use only signals available before that stage.

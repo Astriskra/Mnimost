@@ -136,9 +136,14 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
 
     H = layout.hidden_size
     num_heads = layout.num_heads
-    num_layers = layout.num_layers
+    # Drop identity (zero-unit) MLP stages; attention still lives on layer 0.
+    stages = [st for st in circuit.stages if int(st["gate"].shape[0]) > 0]
+    if not stages:
+        stages = [st for st in circuit.stages]
+    num_layers = len(stages)
+    layout.num_layers = num_layers
     # uniform intermediate size = max hidden units across stages
-    I = max(int(st["gate"].shape[0]) for st in circuit.stages)
+    I = max(int(st["gate"].shape[0]) for st in stages)
     if I < 1:
         I = 1
     config = LlamaConfig(
@@ -158,7 +163,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         tie_word_embeddings=False,
         bos_token_id=0,
         eos_token_id=1,
-        pad_token_id=1,
+        pad_token_id=2,
         use_cache=True,
         initializer_range=0.02,
         attention_dropout=0.0,
@@ -193,7 +198,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
                     layer.self_attn.o_proj,
                 ):
                     proj.weight.zero_()
-            st = circuit.stages[layer_idx]
+            st = stages[layer_idx]
             gate = st["gate"]  # [n_units, H]
             up = st["up"]
             down = st["down"]  # [H, n_units]
@@ -223,7 +228,8 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         "intermediate_size": I,
         "vocab_size": layout.vocab_size,
         "dtype": dtype,
-        "halt": 255,
+        "halt": 0xFFFF,
+        "pc_bytes": 2,
         "token_id_base": 3,
         "program_code_len": len(prog.code),
         "mem_init": {str(k): int(v) & 0xFF for k, v in getattr(prog, "mem_init", {}).items()},
@@ -243,18 +249,19 @@ def encode_prompt_tokens(meta: dict[str, Any], args: list[int]) -> list[int]:
     S = meta["num_slots"]
     R = meta["num_regs"]
     M = meta["ram_size"]
+    pc_bytes = int(meta.get("pc_bytes", 2))
     n_in = meta["num_inputs"]
     if len(args) < n_in:
         raise ValueError(f"expected {n_in} arguments, got {len(args)}")
-    # state bytes: PC (2 nibbles), regs (2 each), mem (2 each)
-    state_bytes = [0] * (1 + R + M)
+    # state bytes: PC bytes, regs, mem (each byte becomes 2 nibble slots)
+    state_bytes = [0] * (pc_bytes + R + M)
     for i in range(n_in):
-        state_bytes[1 + i] = int(args[i]) & 0xFF
+        state_bytes[pc_bytes + i] = int(args[i]) & 0xFF
     mem_init = meta.get("mem_init", {})
     for k, v in mem_init.items():
         ki = int(k)
         if 0 <= ki < M:
-            state_bytes[1 + R + ki] = int(v) & 0xFF
+            state_bytes[pc_bytes + R + ki] = int(v) & 0xFF
     # A leading BOS helps generation stop/start cleanly and is ignored by frame attention.
     tokens = [0]  # <BOS>
     slot = 0
@@ -273,6 +280,7 @@ def decode_generated(meta: dict[str, Any], prompt_len: int, gen_ids: list[int], 
     S = meta["num_slots"]
     R = meta["num_regs"]
     M = meta["ram_size"]
+    pc_bytes = int(meta.get("pc_bytes", 2))
     base = meta["token_id_base"]
     frames: list[list[int]] = []
     vals = list(gen_ids)
@@ -280,7 +288,27 @@ def decode_generated(meta: dict[str, Any], prompt_len: int, gen_ids: list[int], 
     if eos_id in vals:
         vals = vals[: vals.index(eos_id)]
     if len(vals) % S != 0:
-        raise ValueError(f"generated {len(vals)} frame tokens, not a multiple of {S}")
+        complete = len(vals) // S
+        last_pc = None
+        if complete > 0:
+            off = (complete - 1) * S
+            try:
+                nibbles = []
+                for t in range(2 * pc_bytes):
+                    x = vals[off + t] - base
+                    if x < 0:
+                        raise ValueError
+                    nibbles.append(x % 16)
+                pcb = [nibbles[2 * j] | (nibbles[2 * j + 1] << 4) for j in range(pc_bytes)]
+                last_pc = sum(b << (8 * j) for j, b in enumerate(pcb))
+            except Exception:
+                last_pc = None
+        eos_index = gen_ids.index(eos_id) if eos_id in gen_ids else None
+        raise ValueError(
+            f"generated {len(vals)} frame tokens, not a multiple of {S} "
+            f"(complete_frames={complete}, eos_index={eos_index}, last_complete_pc={last_pc}); "
+            "fractional frame usually indicates precision drift in float16; try --dtype float32"
+        )
     for off in range(0, len(vals), S):
         nibbles = []
         for tid in vals[off : off + S]:
@@ -293,7 +321,10 @@ def decode_generated(meta: dict[str, Any], prompt_len: int, gen_ids: list[int], 
         bytes_ = []
         for i in range(0, len(nibbles), 2):
             bytes_.append(nibbles[i] | (nibbles[i + 1] << 4))
-        frames.append(bytes_)
+        pc_val = 0
+        for j in range(pc_bytes):
+            pc_val |= bytes_[j] << (8 * j)
+        frames.append([pc_val] + bytes_[pc_bytes:])
     # frame 0 is prompt initial; each generated frame is state after one step.
     # Last generated frame is HALT state (PC=HALT) with reg0 = return value.
     # If compiler ever stops before HALT frame, return last frame reg0.
@@ -315,7 +346,7 @@ def run_model(model, tok, meta, args: list[int], *, max_new_tokens: int | None =
             do_sample=False,
             temperature=0.0,
             eos_token_id=1,
-            pad_token_id=1,
+            pad_token_id=2,
             use_cache=True,
         )
     gen = out[0, len(prompt) :].tolist()

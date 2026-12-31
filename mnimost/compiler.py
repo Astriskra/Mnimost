@@ -6,8 +6,9 @@
 
 Machine state is a fixed frame of nibble tokens stored in the KV cache:
 
-    slot 0,1        : PC low, high nibble (8-bit PC; 255 = HALT)
-    slots 2..       : each 8-bit register as low/high nibbles
+    slots 0..3      : 16-bit PC as four nibbles (0xFFFF = HALT sentinel;
+                      the IR halt_pc is mapped to 0xFFFF when a transition targets it)
+    slots 4..       : each 8-bit register as low/high nibbles
     subsequent      : each 8-bit RAM word as low/high nibbles
 
 Frame parity toggles every cycle.  Attention layer 0 reads the source frame's
@@ -25,20 +26,21 @@ from typing import Any
 import math
 import torch
 
-from .attention import AttentionLayout, ReadHeadSpec, CONTENT_PAIR_START, RECENCY_PAIR
+from .attention import AttentionLayout, ReadHeadSpec
 from .ir import Instr, Program
 from .primitives import (
-    DEFAULT_SCALE,
     LayeredCircuit,
-    MLPBuilder,
     Rail,
-    ripple_add,
 )
 
-HALT = 255
+HALT = 0xFFFF
 HEAD_DIM = 16
-# head_dim=16 RoPE pair indices: recency at 4 (inv_freq=1e-3), slow content at 6,7
+# head_dim=16 RoPE pair indices: fine recency at 4 (inv_freq=1e-3), coarse
+# recency at 5 (inv_freq~1.78e-4), slow content at 6,7.
 SMALL_RECENCY_PAIR = 4
+SMALL_RECENCY_AMP = 80.0
+SMALL_COARSE_RECENCY_PAIR = 5
+SMALL_COARSE_RECENCY_AMP = 80.0
 SMALL_CONTENT_DIMS = [6, 7]
 
 
@@ -54,7 +56,7 @@ class CompiledLayout:
     embed_pairs: dict[str, Rail]
     embed_pair_count: int
     read_pairs: list[list[Rail]]  # [slot][nibble_bit]
-    clean_bits: dict[str, Rail]  # state bits after cleanup: pc0..pc7, r{r}_{b}, m{m}_{b}
+    clean_bits: dict[str, Rail]  # state bits after cleanup: pc0..pc15, r{r}_{b}, m{m}_{b}
     out_signals: dict[str, Rail]  # final token prediction bits
     num_layers: int
     pair_to_slot: dict[int, str] = field(default_factory=dict)
@@ -71,9 +73,9 @@ class ProgramCompiler:
         self.M = program.ram_size
         self.N = len(program.code)
         if self.N >= HALT:
-            raise ValueError("program has too many instructions for 8-bit PC")
-        # state slots: PC(2), regs(2 each), mem(2 each)
-        self.S = 2 + 2 * self.R + 2 * self.M
+            raise ValueError("program has too many instructions for 16-bit PC")
+        # state slots: PC(4 nibbles), regs(2 each), mem(2 each)
+        self.S = 4 + 2 * self.R + 2 * self.M
         self.last_slot = self.S - 1
         self.vocab_size = 3 + self.S * 32
         self.next_pair = 0
@@ -156,6 +158,8 @@ class ProgramCompiler:
                 const_channel=2 * self.const1,
                 content_dims=SMALL_CONTENT_DIMS,
                 recency_pair=SMALL_RECENCY_PAIR,
+                recency_amp=SMALL_RECENCY_AMP,
+                extra_recency_pairs=((SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),),
             )
             specs.append(spec)
         return specs
@@ -187,74 +191,71 @@ class ProgramCompiler:
         # Ensure builder.inputs includes all inputs; LayeredCircuit hidden_size huge fine for allocation.
 
         # state bit names
-        def pc_bit(i: int) -> str: return f"_rs{0 if i < 4 else 1}_{i % 4}"
-        def reg_bit(r: int, i: int) -> str: return f"_rs{2 + 2*r + (0 if i < 4 else 1)}_{i % 4}"
-        def mem_bit(m: int, i: int) -> str: return f"_rs{2 + 2*R + 2*m + (0 if i < 4 else 1)}_{i % 4}"
+        def pc_bit(i: int) -> str: return f"_rs{i // 4}_{i % 4}"
+        def reg_bit(r: int, i: int) -> str: return f"_rs{4 + 2*r + (0 if i < 4 else 1)}_{i % 4}"
+        def mem_bit(m: int, i: int) -> str: return f"_rs{4 + 2*R + 2*m + (0 if i < 4 else 1)}_{i % 4}"
 
-        def and_term(out: str, lits: list[tuple[str, bool]], coeff=1.0):
-            # helper executed inside a stage context where out exists
-            pass
-
-        # PRE-ALLOCATE all state output names? We build stages sequentially.
-        # Stage: PC equality with each instruction and HALT.
-        # PC bits after cleanup are pc_bit(0..7).
-        pc_bits = [pc_bit(i) for i in range(8)]
+        # Stage: PC equality with each instruction and HALT, plus whole-register
+        # BR_IF zero tests.
+        # PC bits after cleanup are pc_bit(0..15).
+        pc_bits = [pc_bit(i) for i in range(16)]
         with circuit.stage() as st:
             pc_eq_ins: list[str] = []
             for i in range(self.N):
                 name = f"pc_eq_{i}"
                 st.new(name)
-                lits = [(pc_bits[k], not ((i >> k) & 1)) for k in range(8)]
+                lits = [(pc_bits[k], not ((i >> k) & 1)) for k in range(16)]
                 st.builder.conjunction(name, lits, coeff=1.0)
                 pc_eq_ins.append(name)
             pc_eq_halt = "pc_eq_halt"
             st.new(pc_eq_halt)
-            lits = [(pc_bits[k], not ((HALT >> k) & 1)) for k in range(8)]
+            lits = [(pc_bits[k], not ((HALT >> k) & 1)) for k in range(16)]
             st.builder.conjunction(pc_eq_halt, lits, coeff=1.0)
-
-        # Helper to OR many AND terms in one stage: sum of conjunctions, mutually exclusive.
-        def select_bits(out_prefix: str, options: list[tuple[str, list[tuple[str, bool]]]], width: int):
-            """options: list of (sel_name, literals for value bit) -> bits out_prefix+k.
-            Each option is gated by sel AND literal conditions; at most one sel fires.
-            We compute bit k = sum over options of conjunction(sel, literals...) if literal for bit k is positive/negated?
-            Instead options provide full list of literals incl sel for which output bit=1.
-            """
-            raise NotImplementedError
+            # BR_IF takes the branch iff the whole 8-bit register is nonzero.
+            cond_zero: dict[int, str] = {}
+            for r in sorted({int(ins.a) for ins in prog.code if ins.op == "BR_IF"}):
+                cz = f"cond_zero_{r}"
+                st.new(cz)
+                st.builder.conjunction(cz, [(reg_bit(r, k), True) for k in range(8)], coeff=1.0)
+                cond_zero[r] = cz
 
         # ---- Compute instruction control and target PC bits ----
-        # For each instruction i, target PC bit k as constant or branch select.
-        # We need condition value for BR_IF: cond = nonzero(reg[a]). Compute cond per reg first?
-        # cond_bit[r] = OR of reg_bit(r,i) bits; only 0/1 values used. We'll compute via DNF sum of bits (exclusive? bits not exclusive but OR of bits; use conjunction for each bit then sum can >1 if multiple bits set). For branch condition from CMP result 0/1, bit0 suffices. We'll use reg_bit(a,0).
-        # Next PC selection: because pc_eq_ins mutually exclusive and pc_eq_halt, compute each bit via sum of ANDs.
+        # Next PC selection: because pc_eq_ins mutually exclusive and
+        # pc_eq_halt, compute each bit via sum of ANDs.
         with circuit.stage() as st:
-            # Pre-allocate next PC bits and all writeback outputs later; first compute pc_next bits.
             next_pc_names = []
-            for k in range(8):
+            for k in range(16):
                 name = f"npc_{k}"
                 st.new(name)
                 next_pc_names.append(name)
-                # For each instruction i, determine if target bit k is 1.
-                # We need output bit=1 if pc_eq_i AND target_bit_i ==1.
                 for i, ins in enumerate(prog.code):
                     sel = pc_eq_ins[i]
-                    if ins.op in ("JMP",):
+                    if ins.op == "JMP":
                         target = int(ins.a)
+                        if target == self.N:
+                            target = HALT
                         if (target >> k) & 1:
                             st.builder.conjunction(name, [(sel, False)], coeff=1.0)
                     elif ins.op == "BR_IF":
                         tb, eb = int(ins.b), int(ins.c)
-                        cond = reg_bit(int(ins.a), 0)
-                        # if cond -> tb else eb
+                        if tb == self.N:
+                            tb = HALT
+                        if eb == self.N:
+                            eb = HALT
+                        cz = cond_zero[int(ins.a)]
+                        # branch taken (reg != 0) if not cz; not taken if cz
                         if (tb >> k) & 1:
-                            st.builder.conjunction(name, [(sel, False), (cond, False)], coeff=1.0)
+                            st.builder.conjunction(name, [(sel, False), (cz, True)], coeff=1.0)
                         if (eb >> k) & 1:
-                            st.builder.conjunction(name, [(sel, False), (cond, True)], coeff=1.0)
+                            st.builder.conjunction(name, [(sel, False), (cz, False)], coeff=1.0)
                     elif ins.op == "RET":
                         target = HALT
                         if (target >> k) & 1:
                             st.builder.conjunction(name, [(sel, False)], coeff=1.0)
                     else:
                         target = i + 1
+                        if target == self.N:
+                            target = HALT
                         if (target >> k) & 1:
                             st.builder.conjunction(name, [(sel, False)], coeff=1.0)
                 # halt stays halt
@@ -509,11 +510,11 @@ class ProgramCompiler:
         # PC next bits already computed.
 
         # ---- Assemble final next-state bits ----
-        # State slots: pc low/high, regs low/high, mem low/high; next_state_bits[slot][nibble_bit]
+        # State slots: PC low/high, regs low/high, mem low/high; next_state_bits[slot][nibble_bit]
         next_state: list[list[str]] = []
-        # PC bits split into low nibble bits0..3 and high bits4..7
-        next_state.append([next_pc_names[k] for k in range(4)])
-        next_state.append([next_pc_names[4 + k] for k in range(4)])
+        # 16-bit PC split into four nibble slots.
+        for ps in range(4):
+            next_state.append([next_pc_names[4 * ps + k] for k in range(4)])
         for r in range(R):
             next_state.append([next_reg[(r, k)] for k in range(4)])
             next_state.append([next_reg[(r, 4 + k)] for k in range(4)])
@@ -594,7 +595,7 @@ class ProgramCompiler:
             head_dim=HEAD_DIM,
             num_heads=num_heads,
             vocab_size=self.vocab_size,
-            embed_pairs=dict(circuit.available_at_end if False else self.embed_pairs),
+            embed_pairs=dict(self.embed_pairs),
             embed_pair_count=self.embed_pair_count,
             read_pairs=[list(x) for x in self.read_pairs],
             clean_bits={},  # populated below

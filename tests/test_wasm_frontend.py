@@ -76,7 +76,7 @@ int gcd(int a, int b) {
     mod = parse_wasm(open(wasm, "rb").read())
     assert any(v == (0, 1) for v in mod.exports.values())
     prog = compile_wasm_file(wasm, entry_name="gcd")
-    assert len(prog.code) < 255
+    assert len(prog.code) < 65535
     assert prog.ram_size == 0
     for a, b in [(48, 18), (17, 5), (7, 7), (1, 13)]:
         res = execute(prog, [a, b], max_cycles=20000)
@@ -103,7 +103,7 @@ int work(unsigned x) {
     prog = compile_wasm_file(wasm, entry_name="work")
     assert prog.ram_size == 4
     assert prog.mem_init == {0: 10, 1: 20, 2: 30, 3: 40}
-    assert len(prog.code) < 255
+    assert len(prog.code) < 65535
     init = [10, 20, 30, 40]
     for x in [0, 1, 2, 3, 4, 7]:
         idx = x & 3
@@ -137,7 +137,7 @@ int calc(unsigned a, unsigned b) {
 """,
     )
     prog = compile_wasm_file(wasm, entry_name="calc")
-    assert len(prog.code) < 255
+    assert len(prog.code) < 65535
     for a, b in [(0, 0), (1, 2), (0x23, 5), (255, 3)]:
         p = (a * 37 + 0x12345) & 0xFFFFFFFF
         q = ((p >> 7) ^ ((p << 3) & 0xFFFFFFFF)) & 0xFFFFFFFF
@@ -162,7 +162,7 @@ int work(unsigned x) {
 """,
     )
     prog = compile_wasm_file(wasm, entry_name="work")
-    assert len(prog.code) < 255
+    assert len(prog.code) < 65535
     assert prog.mem_init == {0: 10}
     assert execute(prog, [0x23]).return_value == (10 ^ 0x23)
 
@@ -190,3 +190,51 @@ long long bad(long long x) { return x + 1; }
     )
     with pytest.raises(WasmError):
         compile_wasm_file(wasm, entry_name="bad")
+
+
+def test_clang_wasm_constant_dominance_inside_branch(tmp_path):
+    wasm = _compile_c(
+        tmp_path,
+        "dom",
+        """
+static volatile unsigned char mem[2] = {10, 20};
+__attribute__((export_name("work")))
+int work(unsigned x) {
+    if (x) {
+        mem[0] = (unsigned char)(mem[0] ^ 0x5au);
+    }
+    return (int)(mem[0] ^ 0x5au);
+}
+""",
+    )
+    prog = compile_wasm_file(wasm, entry_name="work")
+    # Constant 0x5a first appears inside the branch; if x==0 the branch is
+    # skipped, and hoisting its CONST definition into the prologue is required.
+    assert execute(prog, [0], max_cycles=1000).return_value == 80
+    assert execute(prog, [1], max_cycles=1000).return_value == 10
+    assert execute(prog, [2], max_cycles=1000).return_value == 10
+
+
+def test_clang_wasm_16bit_pc_allows_large_program(tmp_path):
+    wasm = _compile_c(
+        tmp_path,
+        "countdown",
+        """
+__attribute__((export_name("countdown")))
+int countdown(int n) {
+    int s = 0;
+    while (n > 0) {
+        s = s + n;
+        n = n - 1;
+    }
+    return s & 0xff;
+}
+""",
+    )
+    prog = compile_wasm_file(wasm, entry_name="countdown")
+    # This clang -O2 lowering was ~287 IR instructions and rejected by the old
+    # 8-bit PC; the 16-bit PC must accept it and match the closed form.
+    assert 255 < len(prog.code) < 65535
+    for n in (1, 4, 6):
+        r = execute(prog, [n], max_cycles=20000)
+        assert r.return_value == (n * (n + 1) // 2) & 0xFF

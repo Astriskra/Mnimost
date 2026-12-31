@@ -13,7 +13,7 @@ import torch
 from transformers import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaAttention, LlamaRMSNorm, LlamaRotaryEmbedding
 
-from mnimost.attention import RamHeadSpec, ReadHeadSpec
+from mnimost.attention import RamHeadSpec, ReadHeadSpec, recency_logit, min_attention_margin
 
 
 def _make_attn(H: int, head_dim: int, dtype: torch.dtype):
@@ -224,3 +224,69 @@ def test_ram_content_addressable_overwrites(dtype):
             exp = (expected >> b) & 1
             got = float(Y[0, qt, out_pos[b]])
             assert abs(got - exp) < 2e-3, (dtype, qt, addr, b, got, exp)
+
+
+def test_coarse_plus_fine_recency_extends_long_window():
+    """At ~3200 tokens the fine pair reverses; the coarse pair restores latest-wins."""
+    DH, ROPE = 16, 1_000_000.0
+    fine = [(4, 80.0)]
+    dual = [(4, 80.0), (5, 80.0)]
+    old_d, latest_d = 3239, 10
+    # Fine-only recency would prefer the old candidate (higher logit).
+    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine) > \
+        recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine)
+    # Coarse+fine strongly prefers the latest candidate.
+    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual) < \
+        recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual)
+    margin = min_attention_margin(
+        head_dim=DH, rope_theta=ROPE, content_pairs=[6, 7],
+        recency_pairs=dual, content_amp=50.0, recency_amp=None,
+        max_context=3300, slots_per_cycle=15,
+    )
+    assert margin["recency_logit_at_max_context"] < -100.0
+
+    # End-to-end in real LlamaAttention over a 3300-token stream.
+    H = 64
+    L = 3300
+    attn, rot = _make_attn(H, DH, torch.float32)
+    norm = LlamaRMSNorm(H, eps=1e-6)
+    with torch.no_grad():
+        norm.weight.fill_(1.0)
+    q = torch.zeros(H, H); k = torch.zeros(H, H); v = torch.zeros(H, H); o = torch.zeros(H, H)
+    out_pos = 2 * 10
+    spec = ReadHeadSpec(
+        head=0, slot=0, parity_mode="prev",
+        slot_feature_channels={0: 2 * 1},
+        parity_pair=(2 * 2, 2 * 2 + 1),
+        q_parity_pair=(2 * 3, 2 * 3 + 1),
+        value_feature_channels=[2 * 4],
+        output_channels=[out_pos],
+        const_channel=2 * 0,
+        content_dims=[6, 7],
+        recency_pair=4, recency_amp=80.0,
+        extra_recency_pairs=((5, 80.0),),
+    )
+    spec.build(q, k, v, o, hidden_size=H, head_dim=DH, rms=math.sqrt(2.0))
+    with torch.no_grad():
+        attn.q_proj.weight.copy_(q); attn.k_proj.weight.copy_(k)
+        attn.v_proj.weight.copy_(v); attn.o_proj.weight.copy_(o)
+
+    X = torch.empty(1, L, H, dtype=torch.float32)
+    for t in range(L):
+        if t == 10:
+            bits = {0: 1, 1: 1, 2: 0, 3: 0, 4: 1}  # old match, value bit 1
+        elif t == L - 11:
+            bits = {0: 1, 1: 1, 2: 0, 3: 0, 4: 0}  # latest match, value bit 0
+        elif t == L - 1:
+            bits = {0: 1, 1: 1, 2: 1, 3: 0, 4: 0}  # query targets parity 0
+        else:
+            bits = {0: 1, 1: 1, 2: 1, 3: 0, 4: 0}  # parity mismatch
+        X[0, t] = _raw_residual(H, bits, torch.float32)
+    with torch.no_grad():
+        z = norm(X)
+        pos = torch.arange(L).unsqueeze(0)
+        emb = rot(z, pos)
+        out, _ = attn(z, position_embeddings=emb, attention_mask=_causal_mask(L, torch.float32), cache=None)
+        Y = X + out
+    got = float(Y[0, L - 1, out_pos])
+    assert abs(got - 0.0) < 2e-3, got  # latest candidate (value 0) must win
