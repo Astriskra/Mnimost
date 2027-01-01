@@ -40,23 +40,6 @@ RECENCY_AMP = 80.0
 
 
 @dataclass
-class AttentionLayout:
-    """Describes how embedding/read features map onto attention heads."""
-
-    hidden_size: int
-    head_dim: int = 64
-    num_heads: int = 16
-    rope_theta: float = 1_000_000.0
-
-    @property
-    def num_kv_heads(self) -> int:
-        return self.num_heads
-
-    def head_slice(self, head: int) -> slice:
-        return slice(head * self.head_dim, (head + 1) * self.head_dim)
-
-
-@dataclass
 class FeatureSource:
     """A linear source for one attention feature coordinate.
 
@@ -134,6 +117,57 @@ def recency_logit(
     return sum(-(amp**2) * math.sin(float(delta) * inv[pair]) for pair, amp in recency_pairs)
 
 
+def recency_slope(
+    delta: int | float,
+    *,
+    head_dim: int,
+    rope_theta: float,
+    recency_pairs: Sequence[tuple[int, float]],
+) -> float:
+    """Return -d/d(delta) recency_logit; positive while recency is monotonic.
+
+    recency_logit(delta) = -sum(amp^2 * sin(delta * inv[pair])), so its
+    derivative is negative and the recency ordering is strictly decreasing
+    exactly while this positive slope term remains > 0.
+    """
+
+    inv = [1.0 / (rope_theta ** (2 * i / head_dim)) for i in range(head_dim // 2)]
+    return sum((amp**2) * inv[pair] * math.cos(float(delta) * inv[pair]) for pair, amp in recency_pairs)
+
+
+def recency_monotonic_limit(
+    *,
+    head_dim: int,
+    rope_theta: float,
+    recency_pairs: Sequence[tuple[int, float]],
+    max_scan: int = 1 << 20,
+    coarse_step: int = 16,
+) -> int:
+    """First distance where recency_logit stops being strictly decreasing.
+
+    "Most recent match wins" only holds on this finite window; beyond it an
+    older matching (slot, parity) token can outrank the correct one.
+    """
+
+    if not recency_pairs:
+        raise ValueError("at least one recency pair is required")
+
+    def slope(d: int) -> float:
+        return recency_slope(
+            d, head_dim=head_dim, rope_theta=rope_theta, recency_pairs=recency_pairs
+        )
+
+    d = 0
+    while d <= max_scan:
+        if slope(d) <= 0.0:
+            for x in range(max(0, d - coarse_step), d + 1):
+                if slope(x) <= 0.0:
+                    return x
+            return d
+        d += coarse_step
+    return max_scan
+
+
 def min_attention_margin(
     *,
     head_dim: int,
@@ -167,7 +201,7 @@ def min_attention_margin(
         -(sum((amp**2) * math.sin(max_context * inv[pair]) for pair, amp in pairs)) * scale,
         rec * max_context * 0.5,
     )
-    return {
+    out = {
         "per_token_recency_logit": rec,
         "consecutive_cycle_gap": rec * slots_per_cycle,
         "content_match_logit": content_match,
@@ -176,6 +210,12 @@ def min_attention_margin(
             -(amp**2) * math.sin(max_context * inv[pair]) for pair, amp in pairs
         ) * scale,
     }
+    mono = recency_monotonic_limit(
+        head_dim=head_dim, rope_theta=rope_theta, recency_pairs=pairs
+    )
+    out["monotonic_limit"] = mono
+    out["monotonic_over_max_context"] = bool(mono >= max_context)
+    return out
 
 # ---------------------------------------------------------------------------
 # Concrete register/RAM read head construction used by the compiler.

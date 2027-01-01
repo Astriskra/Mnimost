@@ -26,7 +26,7 @@ from typing import Any
 import math
 import torch
 
-from .attention import AttentionLayout, ReadHeadSpec
+from .attention import ReadHeadSpec, recency_monotonic_limit
 from .ir import Instr, Program
 from .primitives import (
     LayeredCircuit,
@@ -35,12 +35,16 @@ from .primitives import (
 
 HALT = 0xFFFF
 HEAD_DIM = 16
+ROPE_THETA = 1_000_000.0
 # head_dim=16 RoPE pair indices: fine recency at 4 (inv_freq=1e-3), coarse
-# recency at 5 (inv_freq~1.78e-4), slow content at 6,7.
+# recency at 5 (inv_freq~1.78e-4), slow content at 6,7.  The coarse amplitude
+# must dominate the fine pair's worst-case negative slope:
+# amp_c^2*inv_c > amp_f^2*inv_f.  With 40/128 this is monotone to ~8.1k tokens
+# (vs ~1.7k with equal amplitudes, where stale matches can outrank newer ones).
 SMALL_RECENCY_PAIR = 4
-SMALL_RECENCY_AMP = 80.0
+SMALL_RECENCY_AMP = 40.0
 SMALL_COARSE_RECENCY_PAIR = 5
-SMALL_COARSE_RECENCY_AMP = 80.0
+SMALL_COARSE_RECENCY_AMP = 128.0
 SMALL_CONTENT_DIMS = [6, 7]
 
 
@@ -56,10 +60,11 @@ class CompiledLayout:
     embed_pairs: dict[str, Rail]
     embed_pair_count: int
     read_pairs: list[list[Rail]]  # [slot][nibble_bit]
-    clean_bits: dict[str, Rail]  # state bits after cleanup: pc0..pc15, r{r}_{b}, m{m}_{b}
+    clean_bits: dict[str, Rail]  # all circuit signals available after the final stage
     out_signals: dict[str, Rail]  # final token prediction bits
     num_layers: int
     pair_to_slot: dict[int, str] = field(default_factory=dict)
+    max_context_tokens: int = 0
 
 
 def _token_id(slot: int, parity: int, nibble: int) -> int:
@@ -72,6 +77,10 @@ class ProgramCompiler:
         self.R = program.num_regs
         self.M = program.ram_size
         self.N = len(program.code)
+        if program.entry != 0:
+            raise ValueError("compiler assumes entry == 0: the initial frame encodes PC=0")
+        if self.N == 0:
+            raise ValueError("empty program: PC=0 never reaches the HALT sentinel 0xFFFF")
         if self.N >= HALT:
             raise ValueError("program has too many instructions for 16-bit PC")
         # state slots: PC(4 nibbles), regs(2 each), mem(2 each)
@@ -135,10 +144,7 @@ class ProgramCompiler:
 
     # ------------------------------------------------------------- attention
     def build_attention(self):
-        layout = AttentionLayout(hidden_size=0, head_dim=HEAD_DIM, num_heads=0)
-        H = 0
-        q = k = v = o = None
-        # We will allocate matrices after hidden size known; return specs now.
+        # Matrices are allocated after the final hidden size is known.
         specs: list[ReadHeadSpec] = []
         slot_feature_channels = {s: 2 * self.slot_pairs[s] for s in range(self.S)}
         par_pair = (2 * self.par_pair, 2 * self.par_pair + 1)
@@ -601,8 +607,16 @@ class ProgramCompiler:
             clean_bits={},  # populated below
             out_signals=out_signals,
             num_layers=len(circuit.stages),
+            max_context_tokens=recency_monotonic_limit(
+                head_dim=HEAD_DIM,
+                rope_theta=ROPE_THETA,
+                recency_pairs=[
+                    (SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP),
+                    (SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),
+                ],
+            ),
         )
-        # record all signals for tests/debugging
+        # record all available circuit signals for tests/debugging
         layout.clean_bits = dict(circuit.available)
         # attention projections at final H
         q = torch.zeros(H, H, dtype=torch.float64)

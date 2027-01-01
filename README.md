@@ -29,11 +29,14 @@ mnimost export-ollama model_dir --name my_prog
 `compile` supports a restricted Python subset: `u8` integers, `bool`,
 fixed-size arrays (`a = [0] * N`, `a = [1, 2, 3]`, `a = [v] * N` for a
 positive constant N; initializers are emitted into RAM), `+ - * & | ^`,
-boolean `and`/`or`/`not` and `True`/`False` (lowered to `AND`/`OR`/`XOR`),
+boolean `and`/`or`/`not` with Python truthiness and `True`/`False`,
 shifts by constants, `== != < <= > >=`, `if/elif/else`, `while`, `break`,
 `continue`, `return`, and array `LOAD`/`STORE`. `u8` multiplication is lowered
 to a shift-add loop. `print(...)` call statements are accepted as no-ops;
-other calls and `while`-`else` are rejected.
+other calls and `while`-`else` are rejected. Bare expression statements and
+docstrings are accepted as no-ops. Constant array indices are bounds-checked at
+compile time; dynamic out-of-bounds indexing is undefined behavior (the IR
+oracle raises `IndexError`).
 
 ## Architecture
 
@@ -50,9 +53,10 @@ other calls and `while`-`else` are rejected.
 - **RoPE registers**: attention heads match slot/parity on slow RoPE pairs
   and use two recency pairs rotated 90° — a fine pair (pair 4, inv_freq 1e-3)
   plus a slower coarse pair (pair 5, inv_freq ~1.78e-4). The coarse term keeps
-  the latest match ordered over a much longer context (monotonic to ~8835
-  tokens, zero-crossing ~17670 tokens) than the fine pair alone (~1571 tokens),
-  extending safe long-loop operation to hundreds/thousands of cycles.
+  the latest match ordered over a much longer context. The compiler balances
+  the amplitudes (fine 40, coarse 128) so the coarse slope dominates; recency
+  is monotonic to ~8.1k tokens (~674 cycles at S=12), and `max_context_tokens`
+  is written into the model config/meta and enforced by `run_model`.
 - **Machine RAM**: reads are a log2(M)-level MUX tree over the RAM frame slots;
   writes use per-word write-enable equality and MUX writeback.
 - **Llama stack**: `bias=False` everywhere, unit RMSNorm weights, SiLU SwiGLU

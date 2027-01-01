@@ -84,6 +84,14 @@ class Lowerer:
         self.arrays[name] = (base, size)
         return base, size
 
+    def _truthy(self, a: int) -> int:
+        """Strict 0/1 register: 1 iff a != 0 (matches Python truthiness)."""
+        zero = self.tmp("tz")
+        self.code.append(Instr("CONST", zero, 0))
+        r = self.tmp("tbool")
+        self.code.append(Instr("CMP_LT", r, zero, a))  # 0 < a
+        return r
+
     # --------------------------------------------------------------- expressions
     def expr(self, node: ast.AST) -> int:
         if isinstance(node, ast.Constant):
@@ -134,13 +142,13 @@ class Lowerer:
             return r
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             a = self.expr(node.operand)
-            one = self.tmp("one")
-            self.code.append(Instr("CONST", one, 1))
+            zero = self.tmp("notz")
+            self.code.append(Instr("CONST", zero, 0))
             r = self.tmp("not")
-            self.code.append(Instr("XOR", r, a, one))
+            self.code.append(Instr("CMP_EQ", r, a, zero))  # exact for every u8 value
             return r
         if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-            vals = [self.expr(v) for v in node.values]
+            vals = [self._truthy(self.expr(v)) for v in node.values]
             op = "AND" if isinstance(node.op, ast.And) else "OR"
             acc = vals[0]
             for v in vals[1:]:
@@ -188,6 +196,13 @@ class Lowerer:
             if not isinstance(node.value, ast.Name) or node.value.id not in self.arrays:
                 raise CompileError("subscript must name an array")
             base, size = self.arrays[node.value.id]
+            if (isinstance(node.slice, ast.Constant)
+                    and isinstance(node.slice.value, int)
+                    and not isinstance(node.slice.value, bool)
+                    and not 0 <= int(node.slice.value) < size):
+                raise CompileError(
+                    f"array index {node.slice.value} out of range for {node.value.id}[{size}]"
+                )
             idx = self.expr(node.slice)
             addr = self.tmp("addr")
             base_r = self.tmp("base")
@@ -285,6 +300,13 @@ class Lowerer:
                 if aname not in self.arrays:
                     raise CompileError(f"unknown array {aname!r}")
                 base, size = self.arrays[aname]
+                if (isinstance(tgt.slice, ast.Constant)
+                        and isinstance(tgt.slice.value, int)
+                        and not isinstance(tgt.slice.value, bool)
+                        and not 0 <= int(tgt.slice.value) < size):
+                    raise CompileError(
+                        f"array index {tgt.slice.value} out of range for {aname}[{size}]"
+                    )
                 idx = self.expr(tgt.slice)
                 addr = self.tmp("saddr")
                 base_r = self.tmp("sbase")
@@ -312,12 +334,17 @@ class Lowerer:
                     self.emit(Instr("MOV", a, r))
                     return
             raise CompileError("unsupported augmented assignment")
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            func = node.value.func
-            if isinstance(func, ast.Name) and func.id == "print":
-                # print(...) is a no-op for machine state.
-                return
-            raise CompileError("only print(...) call statements are supported")
+        if isinstance(node, ast.Expr):
+            if isinstance(node.value, ast.Constant):
+                return  # docstring or bare constant
+            if isinstance(node.value, ast.Call):
+                func = node.value.func
+                if isinstance(func, ast.Name) and func.id == "print":
+                    # print(...) is a no-op for machine state.
+                    return
+                raise CompileError("only print(...) call statements are supported")
+            self.expr(node.value)  # evaluate for effect, discard result
+            return
         if isinstance(node, ast.Pass):
             return
         if isinstance(node, ast.If):

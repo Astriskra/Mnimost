@@ -49,7 +49,7 @@ def token_id(slot: int, parity: int, nibble: int) -> int:
     return 3 + ((slot * 2 + parity) * 16 + nibble)
 
 
-def build_embedding(layout: CompiledLayout, prog: Program, *, rms: float) -> torch.Tensor:
+def build_embedding(layout: CompiledLayout, prog: Program) -> torch.Tensor:
     H = layout.hidden_size
     V = layout.vocab_size
     E = torch.zeros(V, H, dtype=torch.float64)
@@ -128,7 +128,7 @@ def build_lm_head(layout: CompiledLayout) -> torch.Tensor:
     return lm.float()
 
 
-def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None = None):
+def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None = None, max_cycles: int = 10_000):
     compiler = ProgramCompiler(program)
     layout, attn_weights, circuit = compiler.build()
     prog = program
@@ -146,6 +146,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
     I = max(int(st["gate"].shape[0]) for st in stages)
     if I < 1:
         I = 1
+    max_context = max(64, int(layout.max_context_tokens))
     config = LlamaConfig(
         vocab_size=layout.vocab_size,
         hidden_size=H,
@@ -155,7 +156,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         num_key_value_heads=num_heads,
         head_dim=layout.head_dim,
         hidden_act="silu",
-        max_position_embeddings=16384,
+        max_position_embeddings=max_context,
         rms_norm_eps=1e-6,
         rope_parameters={"rope_theta": 1_000_000.0, "rope_type": "default"},
         attention_bias=False,
@@ -175,7 +176,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
     model = LlamaForCausalLM(config).to(torch_dtype)
     with torch.no_grad():
         # Embeddings / head / norms
-        embedding = build_embedding(layout, prog, rms=math.sqrt(2.0)).to(torch_dtype)
+        embedding = build_embedding(layout, prog).to(torch_dtype)
         lm_head = build_lm_head(layout).to(torch_dtype)
         model.model.embed_tokens.weight.copy_(embedding)
         model.lm_head.weight.copy_(lm_head)
@@ -233,6 +234,8 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         "token_id_base": 3,
         "program_code_len": len(prog.code),
         "mem_init": {str(k): int(v) & 0xFF for k, v in getattr(prog, "mem_init", {}).items()},
+        "max_cycles": int(max_cycles),
+        "max_context_tokens": max_context,
     }
     if out_dir is not None:
         os.makedirs(out_dir, exist_ok=True)
@@ -335,9 +338,15 @@ def decode_generated(meta: dict[str, Any], prompt_len: int, gen_ids: list[int], 
 def run_model(model, tok, meta, args: list[int], *, max_new_tokens: int | None = None):
     prompt = encode_prompt_tokens(meta, args)
     S = meta["num_slots"]
-    max_cycles = meta.get("max_cycles", 10000)
+    max_context = int(meta.get("max_context_tokens", 16384))
+    budget = max_context - len(prompt)
+    if budget < S:
+        raise ValueError(f"context budget {budget} < one frame ({S} slots)")
+    max_cycles = int(meta.get("max_cycles", 10000))
     if max_new_tokens is None:
-        max_new_tokens = (max_cycles + 1) * S
+        max_new_tokens = min((max_cycles + 1) * S, budget)
+    else:
+        max_new_tokens = min(int(max_new_tokens), budget)
     input_ids = torch.tensor([prompt], dtype=torch.long)
     with torch.no_grad():
         out = model.generate(
@@ -350,5 +359,10 @@ def run_model(model, tok, meta, args: list[int], *, max_new_tokens: int | None =
             use_cache=True,
         )
     gen = out[0, len(prompt) :].tolist()
+    if 1 not in gen:
+        raise ValueError(
+            f"no EOS after {len(gen)} tokens (budget {budget}); recency is monotonic "
+            f"over {max_context} tokens, i.e. ~{max_context // S} cycles at {S} slots/frame"
+        )
     frames, cycles, ret = decode_generated(meta, len(prompt), gen)
     return ret, frames, gen

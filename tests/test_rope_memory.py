@@ -14,6 +14,10 @@ from transformers import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaAttention, LlamaRMSNorm, LlamaRotaryEmbedding
 
 from mnimost.attention import RamHeadSpec, ReadHeadSpec, recency_logit, min_attention_margin
+from mnimost.compiler import (
+    SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP,
+    SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP,
+)
 
 
 def _make_attn(H: int, head_dim: int, dtype: torch.dtype):
@@ -227,27 +231,30 @@ def test_ram_content_addressable_overwrites(dtype):
 
 
 def test_coarse_plus_fine_recency_extends_long_window():
-    """At ~3200 tokens the fine pair reverses; the coarse pair restores latest-wins."""
+    """At ~4.7k tokens old equal amplitudes reverse; the new 40/128 pair restores latest-wins."""
     DH, ROPE = 16, 1_000_000.0
-    fine = [(4, 80.0)]
-    dual = [(4, 80.0), (5, 80.0)]
-    old_d, latest_d = 3239, 10
+    L = 4700
+    old_d = L - 11  # oldest matching candidate distance from query at L-1
+    latest_d = 10
+    fine_only = [(SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP)]
+    dual = [
+        (SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP),
+        (SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),
+    ]
     # Fine-only recency would prefer the old candidate (higher logit).
-    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine) > \
-        recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine)
-    # Coarse+fine strongly prefers the latest candidate.
-    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual) < \
-        recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual)
+    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine_only) >         recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=fine_only)
+    # Balanced coarse+fine strongly prefers the latest candidate.
+    assert recency_logit(old_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual) <         recency_logit(latest_d, head_dim=DH, rope_theta=ROPE, recency_pairs=dual)
     margin = min_attention_margin(
         head_dim=DH, rope_theta=ROPE, content_pairs=[6, 7],
         recency_pairs=dual, content_amp=50.0, recency_amp=None,
-        max_context=3300, slots_per_cycle=15,
+        max_context=L, slots_per_cycle=15,
     )
+    assert margin["monotonic_over_max_context"] is True
     assert margin["recency_logit_at_max_context"] < -100.0
 
-    # End-to-end in real LlamaAttention over a 3300-token stream.
+    # End-to-end in real LlamaAttention over a 4700-token stream.
     H = 64
-    L = 3300
     attn, rot = _make_attn(H, DH, torch.float32)
     norm = LlamaRMSNorm(H, eps=1e-6)
     with torch.no_grad():
@@ -263,8 +270,8 @@ def test_coarse_plus_fine_recency_extends_long_window():
         output_channels=[out_pos],
         const_channel=2 * 0,
         content_dims=[6, 7],
-        recency_pair=4, recency_amp=80.0,
-        extra_recency_pairs=((5, 80.0),),
+        recency_pair=SMALL_RECENCY_PAIR, recency_amp=SMALL_RECENCY_AMP,
+        extra_recency_pairs=((SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),),
     )
     spec.build(q, k, v, o, hidden_size=H, head_dim=DH, rms=math.sqrt(2.0))
     with torch.no_grad():

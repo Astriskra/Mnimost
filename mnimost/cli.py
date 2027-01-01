@@ -37,9 +37,11 @@ def cmd_compile(args: argparse.Namespace) -> int:
         prog = compile_file(args.program, ram_size=getattr(args, "ram_size", None))
     os.makedirs(args.output, exist_ok=True)
     model, tok, layout, circuit, meta = synthesize(prog, dtype=args.dtype, out_dir=args.output)
+    safe_cycles = layout.max_context_tokens // layout.num_slots if layout.num_slots else 0
     print(
         f"compiled {prog.name}: H={layout.hidden_size} layers={layout.num_layers} "
         f"heads={layout.num_heads} slots={layout.num_slots} vocab={layout.vocab_size} "
+        f"max_context={layout.max_context_tokens} safe_cycles~{safe_cycles} "
         f"dtype={args.dtype} -> {args.output}"
     )
     return 0
@@ -98,16 +100,18 @@ def cmd_export_ollama(args: argparse.Namespace) -> int:
     commands.append(f"ollama create {name} -f {modelfile}")
     commands.append(f"ollama run {name}")
 
-    from_line = f"FROM {gguf_path}" if converted else f"FROM {model_dir}"
+    if not converted:
+        print("error: no GGUF was produced; cannot write a valid Modelfile.", file=sys.stderr)
+        print("commands:")
+        for c in commands:
+            print("  " + c)
+        return 1
     with open(modelfile, "w", encoding="utf-8") as f:
-        f.write(from_line + "\n")
+        f.write(f"FROM {gguf_path}\n")
         f.write('PARAMETER stop "<EOS>"\n')
         f.write("PARAMETER temperature 0\n")
     print(f"wrote {modelfile}")
-    if converted:
-        print(f"wrote {gguf_path}")
-    else:
-        print("llama.cpp convert_hf_to_gguf.py was not found; no GGUF was produced.")
+    print(f"wrote {gguf_path}")
     print("commands:")
     for c in commands:
         print("  " + c)
