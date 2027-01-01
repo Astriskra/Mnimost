@@ -118,7 +118,7 @@ def test_decode_generated_fractional_frame_diagnostic():
     # 3 tokens is a partial frame; first frame token pair encodes PC=1
     partial = [3 + 1, 3 + 0, 3 + 0]
     with pytest.raises(ValueError) as exc:
-        decode_generated(meta, 0, partial)
+        decode_generated(meta, partial)
     msg = str(exc.value)
     assert "float32" in msg and "last_complete_pc" in msg
 

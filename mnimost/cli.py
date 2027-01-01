@@ -21,18 +21,24 @@ def _load_meta(model_dir: str) -> dict:
         return json.load(f)
 
 
-def cmd_compile(args: argparse.Namespace) -> int:
+def _compile_program(args: argparse.Namespace):
     from .frontend import compile_file
-    from .llama_synth import synthesize
 
     if args.program.endswith(".wasm"):
         from .wasm_frontend import compile_wasm_file
 
-        prog = compile_wasm_file(
-            args.program, entry_name=getattr(args, "entry", None), ram_size=getattr(args, "ram_size", None)
+        return compile_wasm_file(
+            args.program,
+            entry_name=getattr(args, "entry", None),
+            ram_size=getattr(args, "ram_size", None),
         )
-    else:
-        prog = compile_file(args.program, ram_size=getattr(args, "ram_size", None))
+    return compile_file(args.program, ram_size=getattr(args, "ram_size", None))
+
+
+def cmd_compile(args: argparse.Namespace) -> int:
+    from .llama_synth import synthesize
+
+    prog = _compile_program(args)
     os.makedirs(args.output, exist_ok=True)
     model, tok, layout, circuit, meta = synthesize(
         prog, dtype=args.dtype, out_dir=args.output, head_dim=getattr(args, "head_dim", 16)
@@ -44,6 +50,22 @@ def cmd_compile(args: argparse.Namespace) -> int:
         f"max_context={layout.max_context_tokens} safe_cycles~{safe_cycles} "
         f"dtype={args.dtype} -> {args.output}"
     )
+    if getattr(args, "stats", False):
+        total_params = sum(int(p.numel()) for p in model.parameters())
+        print(
+            f"stats: IR_instructions={len(prog.code)} slots={layout.num_slots} "
+            f"H={layout.hidden_size} layers={layout.num_layers} "
+            f"params={total_params}"
+        )
+        for i, st in enumerate(circuit.stages):
+            gate = st.get("gate")
+            units = int(st.get("num_units", 0)) if "num_units" in st else (int(gate.shape[0]) if gate is not None else 0)
+            width = int(gate.shape[1]) if gate is not None else layout.hidden_size
+            kept = i == 0 or units > 0
+            print(
+                f"  stage {i}: units={units} width={width} "
+                f"kept={'yes' if kept else 'no'}"
+            )
     return 0
 
 
@@ -62,6 +84,27 @@ def cmd_run(args: argparse.Namespace) -> int:
             mem = fr[1 + meta["num_regs"] :]
             print(f"cycle {i}: PC={fr[0]} regs={regs} mem={mem}")
     print(ret)
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .verify import verify_program
+
+    prog = _compile_program(args)
+    res = verify_program(
+        prog,
+        args.args or [],
+        dtype=args.dtype,
+        head_dim=getattr(args, "head_dim", 16),
+        max_cycles=args.max_cycles,
+    )
+    if not res.ok:
+        print(
+            f"verify FAILED {prog.name}: " + "; ".join(res.errors),
+            file=sys.stderr,
+        )
+        return 1
+    print(f"verify OK {prog.name}: return={res.return_value} cycles={len(res.frames)}")
     return 0
 
 
@@ -145,6 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--ram-size", type=int, default=None, help="RAM window size in bytes (power of two)")
     c.add_argument("--head-dim", type=int, choices=[16, 32], default=16,
                    help="attention head dimension (32 extends the safe recency window)")
+    c.add_argument("--stats", action="store_true", help="print per-stage unit counts and parameter count")
     c.set_defaults(func=cmd_compile)
 
     r = sub.add_parser("run", help="run a compiled model greedily and print its return value")
@@ -153,6 +197,19 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-new-tokens", type=int, default=None)
     r.add_argument("--trace", action="store_true")
     r.set_defaults(func=cmd_run)
+
+    v = sub.add_parser(
+        "verify",
+        help="compile a program and compare greedy model execution against the IR oracle",
+    )
+    v.add_argument("program")
+    v.add_argument("--args", nargs="*", type=int, default=[])
+    v.add_argument("--dtype", choices=["float16", "float32", "bfloat16"], default="float32")
+    v.add_argument("--entry", default=None)
+    v.add_argument("--ram-size", type=int, default=None)
+    v.add_argument("--head-dim", type=int, choices=[16, 32], default=16)
+    v.add_argument("--max-cycles", type=int, default=100000)
+    v.set_defaults(func=cmd_verify)
 
     e = sub.add_parser("export-ollama", help="write a Modelfile and optionally convert to GGUF for Ollama")
     e.add_argument("model_dir")

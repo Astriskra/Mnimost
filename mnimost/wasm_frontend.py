@@ -20,21 +20,34 @@ window; addresses above 255 alias modulo the window.
 
 Supported instruction subset: ``local.get/set/tee``, ``global.get/set``,
 ``i32.const``, ``i32.eqz/eq/ne/lt/gt/le/ge`` (signed and unsigned),
-``i32.add/sub/mul/and/or/xor/shl/shr_s/shr_u/rotl/rotr``,
+``i32.add/sub/mul/div_s/div_u/rem_s/rem_u/and/or/xor/shl/shr_s/shr_u/rotl/rotr``,
 ``i32.extend8_s/extend16_s``, ``i32.load/store`` plus 8/16-bit variants,
-``block``/``loop``/``if``/``else``/``end``, ``br``/``br_if``/``return``,
-``select``, ``drop`` and ``nop``.  Not yet lowered: ``div``/``rem``,
-``clz``/``ctz``/``popcnt``, i64/f32/f64 ops, ``call``/``call_indirect``,
-``br_table``, ``memory.size/grow`` and ``unreachable``; these raise
-``WasmError``.
+``block``/``loop``/``if``/``else``/``end``, ``br``/``br_if``/``br_table``,
+``call`` (direct intra-module calls are inlined; recursion is rejected),
+``return``, ``select``, ``drop`` and ``nop``.  Active data/global offsets must
+be single ``i32.const`` expressions.  Not yet lowered: ``clz``/``ctz``/
+``popcnt``, i64/f32/f64 ops, ``call_indirect``, ``memory.size/grow`` and
+``unreachable``; these raise ``WasmError``.  Division by zero has no trap in
+the weight machine and is undefined (avoid it in programs you run).
+
+Memory used without active data segments (typical for ``.bss``-only C)
+defaults to the full 256-byte window and prints a warning, because a tiny
+window silently aliases most accesses; pass ``--ram-size`` to pin a smaller
+window when the program fits one.
 Host function arguments are passed as the low byte of each i32 parameter (the
 high bytes start zero), and the host return value is the low byte of the i32
 result.
+
+After ``unreachable`` or an unconditional ``br``, wasm's stack is polymorphic;
+this lowerer tracks the stack literally, so contrived valid dead code after
+such an instruction can raise a spurious ``WasmError``.  Clang output does not
+rely on that pattern.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
@@ -433,6 +446,8 @@ class WasmLowerer:
         self.local_regs: list[tuple[int, int, int, int]] = []
         self.global_regs: dict[int, tuple[int, int, int, int]] = {}
         self.params = list(self.ftype.params)
+        self._call_stack: list[int] = [func_index]
+        self._inline_return: tuple[tuple[int, int, int, int] | None, int] | None = None
 
         uses_mem = any(self._node_uses_memory(n) for n in self.func.body)
         self.uses_memory = uses_mem
@@ -442,7 +457,7 @@ class WasmLowerer:
         else:
             if ram_size is not None:
                 self.ram_size = int(ram_size)
-            else:
+            elif module.data_segments:
                 need = 4
                 for off, data in module.data_segments:
                     lo = off & 0xFF
@@ -452,6 +467,16 @@ class WasmLowerer:
                 while rs < need:
                     rs *= 2
                 self.ram_size = rs
+            else:
+                # Memory is used but no active data segment pins the layout
+                # (typical for .bss-only C).  A tiny window silently aliases
+                # nearly every access, so use the full 8-bit address space.
+                self.ram_size = 256
+                print(
+                    "warning: wasm module uses memory without active data segments; "
+                    "defaulting RAM window to 256 bytes (pass --ram-size to reduce it)",
+                    file=sys.stderr,
+                )
         if self.ram_size > 256:
             raise WasmError(
                 f"RAM window {self.ram_size} bytes exceeds the 8-bit address space (max 256)"
@@ -477,7 +502,6 @@ class WasmLowerer:
             self.bc[v] = r
         self.c0 = self.bc[0]; self.c1 = self.bc[1]
         self.c31 = self.bc[31]; self.c128 = self.bc[128]; self.c255 = self.bc[255]
-        self._cache_all_consts = True
         # Zero-initialize declared locals.
         for j, vt in enumerate(self.func.locals):
             if vt != "i32":
@@ -488,9 +512,11 @@ class WasmLowerer:
                 self.emit("CONST", r, 0)
                 regs.append(r)
             self.local_regs.append(tuple(regs))  # type: ignore[arg-type]
-        # Materialize only globals actually referenced by the entry function.
+        # Materialize globals referenced by the entry function or any
+        # intra-module callee that can be inlined.
         used_globals: set[int] = set()
-        self._collect_globals(self.func.body, used_globals)
+        for fn in module.funcs:
+            self._collect_globals(fn.body, used_globals)
         for gi in sorted(used_globals):
             if gi >= len(module.globals):
                 raise WasmError(f"global index {gi} out of range")
@@ -597,9 +623,6 @@ class WasmLowerer:
 
     def _zero_val(self) -> _Val:
         return _Val((self.c0, self.c0, self.c0, self.c0), 0)
-
-    def _bool_val(self, reg: int) -> _Val:
-        return _Val((reg, self.c0, self.c0, self.c0), None)
 
     def _pop(self) -> _Val:
         if not self.stack:
@@ -840,6 +863,79 @@ class WasmLowerer:
         self.bind(exit_lbl)
         return _Val(tuple(res), None)  # type: ignore[arg-type]
 
+    def _neg32(self, A: tuple[int, ...]) -> tuple[int, int, int, int]:
+        return self._sub32((self.c0, self.c0, self.c0, self.c0), tuple(A))
+
+    def _cond_neg32(self, regs: tuple[int, ...], sign: int) -> tuple[int, int, int, int]:
+        res = [self.new_reg("cneg") for _ in range(4)]
+        for i in range(4):
+            self.emit("MOV", res[i], regs[i])
+        neg = self._neg32(regs)
+        neg_lbl = self.new_label()
+        done_lbl = self.new_label()
+        self.br_if(sign, neg_lbl, done_lbl)
+        self.bind(neg_lbl)
+        for i in range(4):
+            self.emit("MOV", res[i], neg[i])
+        self.bind(done_lbl)
+        return tuple(res)  # type: ignore[return-value]
+
+    def _divrem_u32(self, A: _Val, B: _Val) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        q = [self.new_reg("div_q") for _ in range(4)]
+        rem = [self.new_reg("div_r") for _ in range(4)]
+        ash = [self.new_reg("div_a") for _ in range(4)]
+        for i in range(4):
+            self.emit("MOV", q[i], self.c0)
+            self.emit("MOV", rem[i], self.c0)
+            self.emit("MOV", ash[i], A.regs[i])
+        n = self.new_reg("div_n"); self.emit("CONST", n, 32)
+        b_regs = tuple(B.regs)
+        loop_lbl = self.new_label()
+        body_lbl = self.new_label()
+        done_lbl = self.new_label()
+        self.bind(loop_lbl)
+        self.br_if(n, body_lbl, done_lbl)
+        self.bind(body_lbl)
+        top = self.new_reg("div_top")
+        self.emit("SHR", top, ash[3], 7)
+        rs = self._shl1_regs(tuple(rem))
+        for i in range(4):
+            self.emit("MOV", rem[i], rs[i])
+        self.emit("OR", rem[0], rem[0], top)
+        qs = self._shl1_regs(tuple(q))
+        for i in range(4):
+            self.emit("MOV", q[i], qs[i])
+        lt = self._lt_u32(tuple(rem), b_regs)
+        do_sub = self.new_label()
+        after = self.new_label()
+        self.br_if(lt, after, do_sub)
+        self.bind(do_sub)
+        diff = self._sub32(tuple(rem), b_regs)
+        for i in range(4):
+            self.emit("MOV", rem[i], diff[i])
+        self.emit("OR", q[0], q[0], self.c1)
+        self.bind(after)
+        a2 = self._shl1_regs(tuple(ash))
+        for i in range(4):
+            self.emit("MOV", ash[i], a2[i])
+        self.emit("SUB", n, n, self.c1)
+        self.jmp(loop_lbl)
+        self.bind(done_lbl)
+        return tuple(q), tuple(rem)
+
+    def _divrem32(self, A: _Val, B: _Val, *, signed: bool) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        if not signed:
+            return self._divrem_u32(A, B)
+        sa = self.new_reg("div_sa"); self.emit("SHR", sa, A.regs[3], 7)
+        sb = self.new_reg("div_sb"); self.emit("SHR", sb, B.regs[3], 7)
+        abs_a = self._cond_neg32(tuple(A.regs), sa)
+        abs_b = self._cond_neg32(tuple(B.regs), sb)
+        q, r = self._divrem_u32(_Val(abs_a, None), _Val(abs_b, None))
+        sx = self.new_reg("div_sx"); self.emit("XOR", sx, sa, sb)
+        q_signed = self._cond_neg32(q, sx)
+        r_signed = self._cond_neg32(r, sa)
+        return tuple(q_signed), tuple(r_signed)
+
     def _eq32(self, A: tuple[int, ...], B: tuple[int, ...]) -> int:
         eqs = []
         for i in range(4):
@@ -927,14 +1023,90 @@ class WasmLowerer:
             self.emit("STORE", None, a, value.regs[k])
 
 
-    def _emit_function_br_return(self) -> None:
+    def _emit_function_br_return(self, *, peek: bool = False) -> None:
+        if self._inline_return is not None:
+            ret_regs, ret_label = self._inline_return
+            if self.ftype.results:
+                if not self.stack:
+                    raise WasmError("br to function with result but stack is empty")
+                v = self.stack[-1] if peek else self._pop()
+                if ret_regs is None:
+                    raise WasmError("inlined call missing result registers")
+                self._mov_into(ret_regs, v.regs)
+            self.jmp(ret_label)
+            return
         if self.ftype.results:
             if not self.stack:
                 raise WasmError("br to function with result but stack is empty")
-            v = self._pop()
+            # br_if keeps its operand on the fallthrough stack: peek, don't pop.
+            v = self.stack[-1] if peek else self._pop()
             self.emit("RET", None, v.regs[0])
         else:
             self.emit("RET", None, self.c0)
+
+    def _compile_call(self, func_idx: int) -> None:
+        """Inline a direct intra-module call into the current IR program."""
+        if func_idx < 0 or func_idx >= len(self.mod.funcs):
+            raise WasmError(f"call function index {func_idx} out of range")
+        if func_idx in self._call_stack:
+            raise WasmError(f"recursive call to function {func_idx} is not supported")
+        callee = self.mod.funcs[func_idx]
+        ctype = self.mod.types[callee.type_idx]
+        if any(t != "i32" for t in ctype.params):
+            raise WasmError("callee has non-i32 parameters")
+        if any(t != "i32" for t in ctype.results) or len(ctype.results) > 1:
+            raise WasmError("callee has unsupported result type/count")
+
+        args: list[_Val] = []
+        for _ in range(len(ctype.params)):
+            args.append(self._pop())
+        args.reverse()
+
+        ret_regs: tuple[int, int, int, int] | None = None
+        if ctype.results:
+            ret_regs = tuple(self.new_reg(f"call{func_idx}_ret{b}") for b in range(4))  # type: ignore[assignment]
+        ret_label = self.new_label()
+
+        saved_state = (
+            self.func, self.ftype, self.local_regs, self.labels_stack,
+            self._inline_return, self.params,
+        )
+        self.func = callee
+        self.ftype = ctype
+        self.labels_stack = []
+        self._inline_return = (ret_regs, ret_label)
+        self._call_stack.append(func_idx)
+        try:
+            new_locals: list[tuple[int, int, int, int]] = []
+            for i, arg in enumerate(args):
+                regs = tuple(self.new_reg(f"call{func_idx}_arg{i}_b{b}") for b in range(4))  # type: ignore[assignment]
+                self._mov_into(regs, arg.regs)
+                new_locals.append(regs)
+            for j, vt in enumerate(callee.locals):
+                if vt != "i32":
+                    raise WasmError("only i32 locals are supported")
+                regs = tuple(self.new_reg(f"call{func_idx}_loc{j}_b{b}") for b in range(4))  # type: ignore[assignment]
+                for r in regs:
+                    self.emit("CONST", r, 0)
+                new_locals.append(regs)
+            self.local_regs = new_locals
+            self._compile_nodes(callee.body)
+            # Fallthrough path of the callee.
+            if ret_regs is not None:
+                if not self.stack:
+                    raise WasmError("callee result missing on fallthrough stack")
+                res = self._pop()
+                self._mov_into(ret_regs, res.regs)
+            self.jmp(ret_label)
+            self.bind(ret_label)
+        finally:
+            self._call_stack.pop()
+            (
+                self.func, self.ftype, self.local_regs, self.labels_stack,
+                self._inline_return, self.params,
+            ) = saved_state
+        if ret_regs is not None:
+            self._push(_Val(ret_regs, None))
 
     # ----------------------------------------------------- control / dispatch
     def _compile_nodes(self, nodes: list[WasmNode]) -> None:
@@ -1000,18 +1172,53 @@ class WasmLowerer:
                 after_lbl = self.new_label()
                 self.br_if(cond, ret_lbl, after_lbl)
                 self.bind(ret_lbl)
-                self._emit_function_br_return()
+                self._emit_function_br_return(peek=True)
                 self.bind(after_lbl)
                 return
             _, lbl = self.labels_stack[-1 - depth]
             self.br_if(cond, lbl, None)
             return
-        if op == "return":
-            if self.ftype.results:
-                v = self._pop()
+        if op == "br_table":
+            targets, default = node.imm
+            idx_val = self._pop()
+            func_ret_lbl: int | None = None
+            for i, depth in enumerate(targets):
+                depth = int(depth)
+                if depth > len(self.labels_stack):
+                    raise WasmError(f"br_table depth {depth} exceeds label stack")
+                if depth == len(self.labels_stack) and func_ret_lbl is None:
+                    func_ret_lbl = self.new_label()
+                eq = self._eq32(idx_val.regs, self._val_const(i).regs)
+                fall = self.new_label()
+                if depth == len(self.labels_stack):
+                    self.br_if(eq, func_ret_lbl, fall)  # type: ignore[arg-type]
+                else:
+                    self.br_if(eq, self.labels_stack[-1 - depth][1], fall)
+                self.bind(fall)
+            default = int(default)
+            if default > len(self.labels_stack):
+                raise WasmError(f"br_table default depth {default} exceeds label stack")
+            if default == len(self.labels_stack):
+                if func_ret_lbl is None:
+                    func_ret_lbl = self.new_label()
+                self.jmp(func_ret_lbl)
             else:
-                v = self._zero_val()
-            self.emit("RET", None, v.regs[0])
+                self.jmp(self.labels_stack[-1 - default][1])
+            if func_ret_lbl is not None:
+                self.bind(func_ret_lbl)
+                self._emit_function_br_return(peek=True)
+            return
+        if op == "call":
+            self._compile_call(int(node.imm))
+            return
+        if op == "return":
+            if self._inline_return is not None:
+                self._emit_function_br_return()
+            elif self.ftype.results:
+                v = self._pop()
+                self.emit("RET", None, v.regs[0])
+            else:
+                self.emit("RET", None, self.c0)
             return
         if op == "nop":
             return
@@ -1096,6 +1303,28 @@ class WasmLowerer:
         if op == "i32.mul":
             b = self._pop(); a = self._pop()
             self._push(self._mul32(a, b))
+            return
+        if op in ("i32.div_s", "i32.div_u", "i32.rem_s", "i32.rem_u"):
+            b = self._pop(); a = self._pop()
+            signed = op.endswith("_s")
+            want_rem = op.startswith("i32.rem")
+            if a.const is not None and b.const is not None and b.const != 0:
+                av, bv = int(a.const), int(b.const)
+                if signed:
+                    if av & 0x80000000:
+                        av -= 1 << 32
+                    if bv & 0x80000000:
+                        bv -= 1 << 32
+                    qabs = abs(av) // abs(bv)
+                    q = -qabs if (av < 0) ^ (bv < 0) else qabs
+                    r = av - q * bv
+                else:
+                    q = av // bv
+                    r = av % bv
+                self._push(self._val_const((r if want_rem else q) & 0xFFFFFFFF))
+                return
+            q, r = self._divrem32(a, b, signed=signed)
+            self._push(_Val(r if want_rem else q, None))
             return
         if op in ("i32.shl", "i32.shr_s", "i32.shr_u"):
             cnt = self._pop(); a = self._pop()
@@ -1206,11 +1435,14 @@ class WasmLowerer:
             if self.stack:
                 ret = self._pop()
                 ret_reg = ret.regs[0]
+                # A fallthrough value can exist even when the last emitted IR
+                # instruction was a branch-internal RET (e.g. function br_if).
+                self.emit("RET", None, ret_reg)
             else:
                 ret_reg = self.c0
-            # If the body already ended with RET, avoid an extra unreachable RET.
-            if not self.code or self.code[-1].op != "RET":
-                self.emit("RET", None, ret_reg)
+                # If the body already ended with RET, avoid an extra unreachable RET.
+                if not self.code or self.code[-1].op != "RET":
+                    self.emit("RET", None, ret_reg)
         else:
             if not self.code or self.code[-1].op != "RET":
                 self.emit("RET", None, self.c0)

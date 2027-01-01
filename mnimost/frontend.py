@@ -84,14 +84,6 @@ class Lowerer:
         self.arrays[name] = (base, size)
         return base, size
 
-    def _truthy(self, a: int) -> int:
-        """Strict 0/1 register: 1 iff a != 0 (matches Python truthiness)."""
-        zero = self.tmp("tz")
-        self.code.append(Instr("CONST", zero, 0))
-        r = self.tmp("tbool")
-        self.code.append(Instr("CMP_LT", r, zero, a))  # 0 < a
-        return r
-
     # --------------------------------------------------------------- expressions
     def expr(self, node: ast.AST) -> int:
         if isinstance(node, ast.Constant):

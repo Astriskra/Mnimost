@@ -190,6 +190,34 @@ def _init_rotary_buffers(model, config) -> None:
             attn.rotary_emb = make_rotary()
 
 
+def _make_config(config_kwargs: dict, *, max_context: int):
+    """Build LlamaConfig across transformers versions with progressive fallbacks."""
+    from transformers import LlamaConfig
+
+    base = dict(config_kwargs)
+    base["max_position_embeddings"] = max_context
+    variants = [
+        dict(
+            base,
+            rope_theta=ROPE_THETA,
+            rope_parameters={"rope_theta": ROPE_THETA, "rope_type": "default"},
+        ),
+        dict(base, rope_theta=ROPE_THETA),
+        {
+            k: v
+            for k, v in dict(base, rope_theta=ROPE_THETA).items()
+            if k not in ("head_dim", "attention_bias", "mlp_bias")
+        },
+    ]
+    last: Exception | None = None
+    for kw in variants:
+        try:
+            return LlamaConfig(**kw)
+        except TypeError as e:
+            last = e
+    raise RuntimeError(f"unable to construct LlamaConfig: {last}")
+
+
 def synthesize(
     program: Program,
     *,
@@ -205,10 +233,13 @@ def synthesize(
 
     H = layout.hidden_size
     num_heads = layout.num_heads
-    # Drop identity (zero-unit) MLP stages; attention still lives on layer 0.
-    stages = [st for st in circuit.stages if int(st["gate"].shape[0]) > 0]
+    # Drop zero-unit MLP stages (except index 0, where attention lives).
+    stages = [
+        st for i, st in enumerate(circuit.stages)
+        if i == 0 or int(st.get("num_units", 1)) > 0
+    ]
     if not stages:
-        stages = [st for st in circuit.stages]
+        stages = [circuit.stages[0]] if circuit.stages else []
     num_layers = len(stages)
     layout.num_layers = num_layers
     # uniform intermediate size = max hidden units across stages
@@ -237,14 +268,7 @@ def synthesize(
         initializer_range=0.02,
         attention_dropout=0.0,
     )
-    try:
-        config = LlamaConfig(
-            **config_kwargs,
-            rope_theta=ROPE_THETA,  # transformers 4.x path
-            rope_parameters={"rope_theta": ROPE_THETA, "rope_type": "default"},  # 5.x path
-        )
-    except TypeError:
-        config = LlamaConfig(**config_kwargs, rope_theta=ROPE_THETA)
+    config = _make_config(config_kwargs, max_context=max_context)
     # exact eager attention is the clearest portable reference path
     try:
         config.attn_implementation = "eager"
@@ -369,7 +393,7 @@ def encode_prompt_tokens(meta: dict[str, Any], args: list[int]) -> list[int]:
     return tokens
 
 
-def decode_generated(meta: dict[str, Any], prompt_len: int, gen_ids: list[int], *, eos_id: int = 1):
+def decode_generated(meta: dict[str, Any], gen_ids: list[int], *, eos_id: int = 1):
     """Decode frames from generated ids; returns (frames, cycles, return_value)."""
 
     S = meta["num_slots"]
@@ -457,5 +481,5 @@ def run_model(model, tok, meta, args: list[int], *, max_new_tokens: int | None =
             f"over {max_context} tokens, i.e. ~{max_context // S} cycles at {S} slots/frame; "
             "if this is unexpected, try --dtype float32"
         )
-    frames, cycles, ret = decode_generated(meta, len(prompt), gen)
+    frames, cycles, ret = decode_generated(meta, gen)
     return ret, frames, gen

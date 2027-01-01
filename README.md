@@ -22,7 +22,9 @@ uv pip install --python .venv/bin/python -e .
 
 ```bash
 mnimost compile program.py -o model_dir --dtype float32
+mnimost compile program.py -o model_dir --stats
 mnimost run model_dir --args 7 3
+mnimost verify program.py --args 7 3
 mnimost export-ollama model_dir --name my_prog
 ```
 
@@ -120,14 +122,28 @@ Linear memory maps through its low address bits into the compiler's
 power-of-two RAM window (`ram_size`, inferred from active data segments,
 capped at **256 bytes** because IR addresses are 8-bit); addresses above 255
 alias modulo the window. Static data segments are preloaded into the initial
-frame. Only a single `i32.const` expression is accepted for data/global
-offsets; other expressions are rejected. Function-level `br`/`br_if` lower to
-returns. Host arguments are passed as the low byte of each i32 parameter (high
-bytes start zero), and the return value is the low byte of the i32 result.
-The weight machine uses a 16-bit PC, so lowered entry functions can contain up
-to 65534 IR instructions. The exact supported wasm opcode subset is documented
-in `mnimost/wasm_frontend.py`; unsupported ops (div/rem, clz/ctz/popcnt, i64,
-calls, br_table, memory.size/grow) raise `WasmError`.
+frame. A module that uses memory but has no active data segment (for example a
+`.bss`-only C program) defaults to the full 256-byte window and prints a
+warning, since a tiny inferred window would silently alias nearly every
+access; pass `--ram-size` to pin a smaller window when it fits. Only a single
+`i32.const` expression is accepted for data/global offsets; other expressions
+are rejected. Function-level `br`/`br_if`/`br_table` lower to returns/copies
+with fallthrough stack preservation. Direct intra-module `call` is inlined
+(recursive calls are rejected), and `i32.div_s/div_u/rem_s/rem_u` are lowered;
+division by zero is undefined (no trap). Host arguments are passed as the low
+byte of each i32 parameter (high bytes start zero), and the return value is
+the low byte of the i32 result. The weight machine uses a 16-bit PC, so lowered
+entry functions can contain up to 65534 IR instructions. The exact supported
+wasm opcode subset is documented in `mnimost/wasm_frontend.py`; unsupported
+ops (`clz`/`ctz`/`popcnt`, i64/f32/f64, `call_indirect`, `memory.size/grow`,
+`unreachable`) raise `WasmError`.
+
+`mnimost compile --stats` prints per-stage MLP unit counts, slots, hidden size,
+and total parameter count. `mnimost verify program.py --args ...` compiles the
+program in memory, executes the IR oracle, and compares greedy model execution
+(return value, frame count, final memory, and EOS) for a differential check.
+The same differential harness is exercised by `tests/test_diff_fuzz.py`, and
+`tests/test_allocator.py` property-tests register allocation semantics.
 
 The clang verification test compiles C with
 `clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--global-base=0

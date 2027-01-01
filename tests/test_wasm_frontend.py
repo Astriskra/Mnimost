@@ -136,7 +136,7 @@ int calc(unsigned a, unsigned b) {
 }
 """,
     )
-    prog = compile_wasm_file(wasm, entry_name="calc")
+    prog = compile_wasm_file(wasm, entry_name="calc", ram_size=4)
     assert len(prog.code) < 65535
     for a, b in [(0, 0), (1, 2), (0x23, 5), (255, 3)]:
         p = (a * 37 + 0x12345) & 0xFFFFFFFF
@@ -213,6 +213,40 @@ int work(unsigned x) {
     assert execute(prog, [0], max_cycles=1000).return_value == 80
     assert execute(prog, [1], max_cycles=1000).return_value == 10
     assert execute(prog, [2], max_cycles=1000).return_value == 10
+
+
+def test_clang_wasm_call_division_and_switch(tmp_path):
+    wasm = _compile_c(
+        tmp_path,
+        "features",
+        """
+__attribute__((noinline)) static int helper(int a, int b) {
+    return (a / b) + (a % b);
+}
+__attribute__((export_name("calc")))
+int calc(int a, int b) {
+    volatile int x = a;
+    volatile int y = b;
+    return helper(x, y) & 0xff;
+}
+__attribute__((export_name("sw")))
+int sw(int x) {
+    switch (x) {
+        case 0: return 10;
+        case 1: return 20;
+        case 2: return 30;
+        default: return 40;
+    }
+}
+""",
+    )
+    p_calc = compile_wasm_file(wasm, entry_name="calc", ram_size=256)
+    for a, b in [(20, 3), (17, 5), (100, 7)]:
+        exp = ((a // b) + (a % b)) & 0xFF
+        assert execute(p_calc, [a, b], max_cycles=20000).return_value == exp
+    p_sw = compile_wasm_file(wasm, entry_name="sw", ram_size=256)
+    for x, exp in [(0, 10), (1, 20), (2, 30), (9, 40)]:
+        assert execute(p_sw, [x], max_cycles=20000).return_value == exp
 
 
 def test_clang_wasm_16bit_pc_allows_large_program(tmp_path):

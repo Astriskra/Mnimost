@@ -295,60 +295,35 @@ class ProgramCompiler:
                 if (HALT >> k) & 1:
                     st.builder.conjunction(name, [(pc_eq_halt, False)], coeff=1.0)
 
-        # ---- Per-instruction operand selection A and B (8-bit) ----
-        # Define operand bits for each instruction:
-        #  only instructions that write/use A: ADD,SUB,AND,OR,XOR,CMP_EQ,CMP_LT,LOAD,STORE,MOV,BR_IF(cond),RET(return reg),CONST
-        # A = first source register or immediate; B = second source register or immediate
-        def ins_a_bits(ins: Instr) -> list[str]:
-            if ins.op == "CONST":
-                v = int(ins.a) & 0xFF
-                return ["const1" if (v >> k) & 1 else "const0" for k in range(8)]
-            if ins.op == "MOV":
-                return [reg_bit(int(ins.a), k) for k in range(8)]
-            if ins.op in ("SHR", "SHL"):
-                return [reg_bit(int(ins.a), k) for k in range(8)]
-            if ins.op in ("ADD", "SUB", "AND", "OR", "XOR", "CMP_EQ", "CMP_LT"):
-                return [reg_bit(int(ins.a), k) for k in range(8)]
-            if ins.op == "LOAD":
-                return [reg_bit(int(ins.a), k) for k in range(8)]  # address
-            if ins.op == "STORE":
-                return [reg_bit(int(ins.a), k) for k in range(8)]  # address
-            if ins.op == "BR_IF":
-                return [reg_bit(int(ins.a), k) for k in range(8)]
-            if ins.op == "RET":
-                return [reg_bit(int(ins.a), k) for k in range(8)]
-            return ["const0" for _ in range(8)]
-
-        def ins_b_bits(ins: Instr) -> list[str]:
-            if ins.op in ("ADD", "SUB", "AND", "OR", "XOR", "CMP_EQ", "CMP_LT"):
-                return [reg_bit(int(ins.b), k) for k in range(8)]
-            if ins.op == "STORE":
-                return [reg_bit(int(ins.b), k) for k in range(8)]
-            return ["const0" for _ in range(8)]
-
-        # Select A/B bits via sum of AND(sel_i, bit_i) in one stage.  These bits
-        # are selected by PC; for instructions with no use they are 0.
+        # ---- Per-register read enables + operand mux A/B (8-bit) ----
+        # Only ALU/LOAD/STORE consume the operand buses; CONST/MOV/SHR/SHL/
+        # BR_IF/RET read operands directly via register bits.
+        A_READS = {"ADD", "SUB", "AND", "OR", "XOR", "CMP_EQ", "CMP_LT", "LOAD", "STORE"}
+        B_READS = {"ADD", "SUB", "AND", "OR", "XOR", "CMP_EQ", "CMP_LT", "STORE"}
         with circuit.stage() as st:
-            sel_a = []
-            sel_b = []
-            pre_a = [ins_a_bits(ins) for ins in prog.code]
-            pre_b = [ins_b_bits(ins) for ins in prog.code]
+            a_src = sorted({int(i.a) for i in prog.code if i.op in A_READS})
+            b_src = sorted({int(i.b) for i in prog.code if i.op in B_READS})
+            a_en: dict[int, str] = {}
+            b_en: dict[int, str] = {}
+            for r in a_src:
+                a_en[r] = st.new(f"a_en_{r}")
+            for r in b_src:
+                b_en[r] = st.new(f"b_en_{r}")
+            for i, ins in enumerate(prog.code):
+                if ins.op in A_READS:
+                    st.builder.conjunction(a_en[int(ins.a)], [(pc_eq_ins[i], False)], coeff=1.0)
+                if ins.op in B_READS:
+                    st.builder.conjunction(b_en[int(ins.b)], [(pc_eq_ins[i], False)], coeff=1.0)
+        with circuit.stage() as st:
+            sel_a: list[str] = []
+            sel_b: list[str] = []
             for k in range(8):
-                n = f"opA_{k}"; st.new(n); sel_a.append(n)
+                na = f"opA_{k}"; st.new(na); sel_a.append(na)
+                for r, en in a_en.items():
+                    st.builder.conjunction(na, [(en, False), (reg_bit(r, k), False)], coeff=1.0)
                 nb = f"opB_{k}"; st.new(nb); sel_b.append(nb)
-                for i, ins in enumerate(prog.code):
-                    sel = pc_eq_ins[i]
-                    ab = pre_a[i][k]
-                    bb = pre_b[i][k]
-                    # Skip terms that can only contribute 0; this keeps the
-                    # MLP width proportional to real datapath uses.
-                    if ab != "const0":
-                        lits = [(sel, False)] if ab == "const1" else [(sel, False), (ab, False)]
-                        st.builder.conjunction(n, lits, coeff=1.0)
-                    if bb != "const0":
-                        lits = [(sel, False)] if bb == "const1" else [(sel, False), (bb, False)]
-                        st.builder.conjunction(nb, lits, coeff=1.0)
-        # Wait: if ab is const0, conjunction(sel, const0) yields 0 (valid). If bit_i is 1 then exact 1.
+                for r, en in b_en.items():
+                    st.builder.conjunction(nb, [(en, False), (reg_bit(r, k), False)], coeff=1.0)
 
         # ---- Shared ALU: bitwise + parallel-prefix ADD/SUB + CMP_EQ/CMP_LT ----
         with circuit.stage() as st:

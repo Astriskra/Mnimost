@@ -448,6 +448,7 @@ class LayeredCircuit:
             stg["gate"] = gate
             stg["up"] = up
             stg["down"] = down
+            stg["num_units"] = len(b._units)
             # drop builder reference so large matrices are not duplicated
             del stg["builder"]
 

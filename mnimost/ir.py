@@ -17,8 +17,6 @@ class Instr:
     a: Any = None
     b: Any = None
     c: Any = None
-    # optional metadata for LOAD/STORE etc.
-    width: int = 8
 
 
 @dataclass
@@ -48,12 +46,6 @@ class Program:
         if self.num_slots == 0:
             # 4 nibble slots for 16-bit PC, 2 per register, 2 per RAM byte.
             self.num_slots = 4 + 2 * self.num_regs + 2 * self.ram_size
-
-    @property
-    def num_blocks(self) -> int:
-        # Number of control locations including halt.
-        return len(self.code) + 1
-
 
 @dataclass
 class RunResult:
@@ -170,7 +162,7 @@ def allocate_registers(program: Program) -> Program:
             a = remap(ins.a)
             b = ins.b
             c = ins.c
-        new_code.append(Instr(op, dst, a, b, c, width=ins.width))
+        new_code.append(Instr(op, dst, a, b, c))
     program.code = new_code
     program.num_regs = (max(colors.values()) + 1) if colors else 1
     # Keep the derived slot count in sync with the post-allocation register count.
@@ -200,7 +192,12 @@ def execute(
             mem[int(k)] = int(v) & 0xFF
     if mem_init:
         for k, v in mem_init.items():
-            mem[k] = int(v) & 0xFF
+            ki = int(k)
+            if not (0 <= ki < program.ram_size):
+                raise IndexError(
+                    f"mem_init address {ki} out of range for ram_size={program.ram_size}"
+                )
+            mem[ki] = int(v) & 0xFF
     pc = program.entry
     cycles = 0
     tr: list[tuple[int, list[int]]] = []
