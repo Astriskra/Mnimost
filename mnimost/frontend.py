@@ -148,14 +148,7 @@ class Lowerer:
             self.code.append(Instr("CMP_EQ", r, a, zero))  # exact for every u8 value
             return r
         if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-            vals = [self._truthy(self.expr(v)) for v in node.values]
-            op = "AND" if isinstance(node.op, ast.And) else "OR"
-            acc = vals[0]
-            for v in vals[1:]:
-                r = self.tmp("bool")
-                self.code.append(Instr(op, r, acc, v))
-                acc = r
-            return acc
+            return self._emit_boolop_chain(node.values, isinstance(node.op, ast.And))
         if isinstance(node, ast.Compare):
             if len(node.ops) != 1 or len(node.comparators) != 1:
                 raise CompileError("only single comparisons are supported")
@@ -212,6 +205,31 @@ class Lowerer:
             self.code.append(Instr("LOAD", r, addr))
             return r
         raise CompileError(f"unsupported expression {type(node).__name__}")
+
+    def _emit_boolop_chain(self, values: list[ast.AST], is_and: bool) -> int:
+        """Lower Python operand-returning short-circuit ``and``/``or``."""
+        a = self.expr(values[0])
+        if len(values) == 1:
+            return a
+        res = self.tmp("boolv")
+        br = len(self.code)
+        self.code.append(Instr("BR_IF", None, a, 0, 0))
+        use_a = len(self.code)
+        self.emit(Instr("MOV", res, a))
+        jmp_end = len(self.code)
+        self.code.append(Instr("JMP", None, 0))
+        eval_rest = len(self.code)
+        b = self._emit_boolop_chain(values[1:], is_and)
+        self.emit(Instr("MOV", res, b))
+        end_pc = len(self.code)
+        self.code[jmp_end].a = end_pc
+        if is_and:
+            self.code[br].b = eval_rest  # truthy -> evaluate right operand
+            self.code[br].c = use_a      # falsy -> return left operand
+        else:
+            self.code[br].b = use_a      # truthy -> return left operand
+            self.code[br].c = eval_rest  # falsy -> evaluate right operand
+        return res
 
     def _emit_mul(self, a: int, b: int) -> int:
         """Lower u8 multiplication to a shift-add loop; returns product (mod 256)."""
@@ -274,7 +292,9 @@ class Lowerer:
                     raise CompileError("missing value")
                 # Array allocation statements were assigned a RAM region
                 # during source discovery; emit their non-zero elements.
-                if tgt.id in self.arrays and isinstance(node.value, (ast.List, ast.BinOp)):
+                if tgt.id in self.arrays:
+                    if not isinstance(node.value, (ast.List, ast.BinOp)):
+                        raise CompileError(f"cannot rebind array {tgt.id!r} to a non-array value")
                     elements = _list_elements(node.value)
                     if elements is None:
                         raise CompileError("array initializer must be a list or [value] * positive_constant")
@@ -433,6 +453,10 @@ def compile_source(source: str, *, name: str = "program", ram_size: int | None =
             ram_size *= 2
     elif ram_size < need_ram:
         raise CompileError(f"RAM size {ram_size} too small for arrays needing {need_ram}")
+    if ram_size < 0:
+        raise CompileError(f"RAM size must be non-negative, got {ram_size}")
+    if ram_size & (ram_size - 1):
+        raise CompileError(f"ram_size must be a power of two, got {ram_size}")
     lower = Lowerer(_Fn(fn_node.name, args, fn_node.body), ram_size=ram_size)
     # function args occupy registers 0..n-1
     for a in args:

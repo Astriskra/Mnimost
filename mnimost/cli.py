@@ -14,8 +14,6 @@ import subprocess
 import sys
 from typing import Sequence
 
-import torch
-
 
 def _load_meta(model_dir: str) -> dict:
     path = os.path.join(model_dir, "mnimost_meta.json")
@@ -36,11 +34,13 @@ def cmd_compile(args: argparse.Namespace) -> int:
     else:
         prog = compile_file(args.program, ram_size=getattr(args, "ram_size", None))
     os.makedirs(args.output, exist_ok=True)
-    model, tok, layout, circuit, meta = synthesize(prog, dtype=args.dtype, out_dir=args.output)
+    model, tok, layout, circuit, meta = synthesize(
+        prog, dtype=args.dtype, out_dir=args.output, head_dim=getattr(args, "head_dim", 16)
+    )
     safe_cycles = layout.max_context_tokens // layout.num_slots if layout.num_slots else 0
     print(
         f"compiled {prog.name}: H={layout.hidden_size} layers={layout.num_layers} "
-        f"heads={layout.num_heads} slots={layout.num_slots} vocab={layout.vocab_size} "
+        f"heads={layout.num_heads} head_dim={layout.head_dim} slots={layout.num_slots} vocab={layout.vocab_size} "
         f"max_context={layout.max_context_tokens} safe_cycles~{safe_cycles} "
         f"dtype={args.dtype} -> {args.output}"
     )
@@ -66,12 +66,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_export_ollama(args: argparse.Namespace) -> int:
-    """Emit a Modelfile and, if llama.cpp's converter is available, a GGUF.
+    """Convert a compiled model to GGUF and write a Modelfile for Ollama.
 
-    The Modelfile and exact commands are always written.  If
-    ``convert_hf_to_gguf.py`` is found on PATH or via $MNIMOST_GGUF_CONVERTER,
-    we invoke it to produce ``<name>.gguf``.  Users can then run
-    ``ollama create <name> -f Modelfile``.
+    Invokes ``convert_hf_to_gguf.py`` (or the console-script executable) when
+    available via PATH or $MNIMOST_GGUF_CONVERTER.  If no GGUF is produced,
+    prints the exact commands and returns an error instead of emitting a
+    Modelfile that Ollama cannot load.
     """
 
     model_dir = os.path.abspath(args.model_dir)
@@ -87,8 +87,16 @@ def cmd_export_ollama(args: argparse.Namespace) -> int:
     )
     commands = []
     converted = False
+    if args.outtype != "f32":
+        print(
+            f"warning: --outtype {args.outtype} can break exact dual-rail margins; f32 is recommended",
+            file=sys.stderr,
+        )
     if converter:
-        cmd = [sys.executable, converter, model_dir, "--outfile", gguf_path, "--outtype", args.outtype]
+        if converter.endswith(".py"):
+            cmd = [sys.executable, converter, model_dir, "--outfile", gguf_path, "--outtype", args.outtype]
+        else:
+            cmd = [converter, model_dir, "--outfile", gguf_path, "--outtype", args.outtype]
         commands.append(" ".join(cmd))
         proc = subprocess.run(cmd, cwd=out_dir)
         converted = proc.returncode == 0 and os.path.exists(gguf_path)
@@ -106,10 +114,17 @@ def cmd_export_ollama(args: argparse.Namespace) -> int:
         for c in commands:
             print("  " + c)
         return 1
+    num_ctx = None
+    meta_path = os.path.join(model_dir, "mnimost_meta.json")
+    if os.path.exists(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            num_ctx = json.load(f).get("max_context_tokens")
     with open(modelfile, "w", encoding="utf-8") as f:
         f.write(f"FROM {gguf_path}\n")
         f.write('PARAMETER stop "<EOS>"\n')
         f.write("PARAMETER temperature 0\n")
+        if num_ctx:
+            f.write(f"PARAMETER num_ctx {int(num_ctx)}\n")
     print(f"wrote {modelfile}")
     print(f"wrote {gguf_path}")
     print("commands:")
@@ -128,6 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--dtype", choices=["float16", "float32", "bfloat16"], default="float32")
     c.add_argument("--entry", default=None, help="exported wasm function name (default: first public export)")
     c.add_argument("--ram-size", type=int, default=None, help="RAM window size in bytes (power of two)")
+    c.add_argument("--head-dim", type=int, choices=[16, 32], default=16,
+                   help="attention head dimension (32 extends the safe recency window)")
     c.set_defaults(func=cmd_compile)
 
     r = sub.add_parser("run", help="run a compiled model greedily and print its return value")
@@ -141,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("model_dir")
     e.add_argument("--name", required=True)
     e.add_argument("--output", default=None)
-    e.add_argument("--outtype", default="f16", choices=["f32", "f16", "bf16", "q8_0", "q4_0"])
+    e.add_argument("--outtype", default="f32", choices=["f32", "f16", "bf16", "q8_0", "q4_0"])
     e.set_defaults(func=cmd_export_ollama)
     return p
 

@@ -173,6 +173,8 @@ def allocate_registers(program: Program) -> Program:
         new_code.append(Instr(op, dst, a, b, c, width=ins.width))
     program.code = new_code
     program.num_regs = (max(colors.values()) + 1) if colors else 1
+    # Keep the derived slot count in sync with the post-allocation register count.
+    program.num_slots = 4 + 2 * program.num_regs + 2 * program.ram_size
     # keep only meaningful names for fixed regs; temps are anonymous
     program.reg_names = {r: program.reg_names.get(r, f"r{r}") for r in range(program.num_regs)}
     return program
@@ -244,10 +246,20 @@ def execute(
             regs[ins.dst] = 1 if regs[ins.a] < regs[ins.b] else 0
             pc += 1
         elif op == "LOAD":
-            regs[ins.dst] = mem[regs[ins.a]] & 0xFF
+            addr = regs[ins.a] & 0xFF
+            if not (0 <= addr < program.ram_size):
+                raise IndexError(
+                    f"LOAD address {addr} out of range for ram_size={program.ram_size} at pc={pc}"
+                )
+            regs[ins.dst] = mem[addr] & 0xFF
             pc += 1
         elif op == "STORE":
-            mem[regs[ins.a]] = regs[ins.b] & 0xFF
+            addr = regs[ins.a] & 0xFF
+            if not (0 <= addr < program.ram_size):
+                raise IndexError(
+                    f"STORE address {addr} out of range for ram_size={program.ram_size} at pc={pc}"
+                )
+            mem[addr] = regs[ins.b] & 0xFF
             pc += 1
         elif op == "JMP":
             pc = int(ins.a)

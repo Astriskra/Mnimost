@@ -47,6 +47,24 @@ SMALL_COARSE_RECENCY_PAIR = 5
 SMALL_COARSE_RECENCY_AMP = 128.0
 SMALL_CONTENT_DIMS = [6, 7]
 
+# Optional geometry presets.  head_dim=32 uses slower content pairs [14,15] and
+# three recency pairs (8: inv=1e-3, amp=20; 10: inv=1.78e-4, amp=48;
+# 12: inv=3.16e-5, amp=224), giving an analytical monotonic limit of ~45.8k
+# tokens with enough softmax slope for sharp latest-match selection.  Its
+# worst-case q.k bound is ~57.9k, so the fp16 guard restricts it to float32.
+HEAD_DIM_GEOMETRIES: dict[int, tuple[list[int], list[tuple[int, float]]]] = {
+    16: (list(SMALL_CONTENT_DIMS), [(SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP),
+                                    (SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP)]),
+    32: ([14, 15], [(8, 20.0), (10, 48.0), (12, 224.0)]),
+}
+
+
+def head_dim_geometry(head_dim: int) -> tuple[list[int], list[tuple[int, float]]]:
+    if head_dim not in HEAD_DIM_GEOMETRIES:
+        raise ValueError(f"unsupported head_dim {head_dim}; choose one of {sorted(HEAD_DIM_GEOMETRIES)}")
+    content, recency = HEAD_DIM_GEOMETRIES[head_dim]
+    return list(content), list(recency)
+
 
 @dataclass
 class CompiledLayout:
@@ -60,11 +78,20 @@ class CompiledLayout:
     embed_pairs: dict[str, Rail]
     embed_pair_count: int
     read_pairs: list[list[Rail]]  # [slot][nibble_bit]
-    clean_bits: dict[str, Rail]  # all circuit signals available after the final stage
+    signals: dict[str, Rail]  # all circuit signals available after the final stage
     out_signals: dict[str, Rail]  # final token prediction bits
     num_layers: int
     pair_to_slot: dict[int, str] = field(default_factory=dict)
     max_context_tokens: int = 0
+
+    @property
+    def clean_bits(self) -> dict[str, Rail]:
+        """Backward-compatible alias for :attr:`signals`."""
+        return self.signals
+
+    @clean_bits.setter
+    def clean_bits(self, value: dict[str, Rail]) -> None:
+        self.signals = value
 
 
 def _token_id(slot: int, parity: int, nibble: int) -> int:
@@ -72,7 +99,9 @@ def _token_id(slot: int, parity: int, nibble: int) -> int:
 
 
 class ProgramCompiler:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, head_dim: int = HEAD_DIM):
+        self.head_dim = int(head_dim)
+        self.content_dims, self.recency_pairs = head_dim_geometry(self.head_dim)
         self.prog = program
         self.R = program.num_regs
         self.M = program.ram_size
@@ -162,10 +191,10 @@ class ProgramCompiler:
                 value_feature_channels=val_chans,
                 output_channels=out_chans,
                 const_channel=2 * self.const1,
-                content_dims=SMALL_CONTENT_DIMS,
-                recency_pair=SMALL_RECENCY_PAIR,
-                recency_amp=SMALL_RECENCY_AMP,
-                extra_recency_pairs=((SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),),
+                content_dims=self.content_dims,
+                recency_pair=self.recency_pairs[0][0],
+                recency_amp=self.recency_pairs[0][1],
+                extra_recency_pairs=tuple(self.recency_pairs[1:]),
             )
             specs.append(spec)
         return specs
@@ -189,12 +218,10 @@ class ProgramCompiler:
         for s in range(S):
             for b in range(4):
                 inputs[f"_rs{s}_{b}"] = self.read_pairs[s][b]
-        circuit = LayeredCircuit(2 * (self.next_pair + 8), inputs)  # placeholder, update later
-        # NOTE: LayeredCircuit hidden_size is used only for bounds/output pair checks;
-        # we rebuild with final hidden size later.  Pair allocation is tracked by us.
-        circuit.hidden_size = 10**9
-        circuit.next_pair = self.next_pair
-        # Ensure builder.inputs includes all inputs; LayeredCircuit hidden_size huge fine for allocation.
+        # Defer the final hidden width until all circuit pairs are allocated;
+        # LayeredCircuit.finalize validates every output pair against the
+        # chosen Llama hidden_size and materializes the stage matrices.
+        circuit = LayeredCircuit(None, inputs, first_free_pair=self.next_pair)
 
         # state bit names
         def pc_bit(i: int) -> str: return f"_rs{i // 4}_{i % 4}"
@@ -487,28 +514,33 @@ class ProgramCompiler:
             else:
                 result_bits_by_ins.append(ins_result_bits(ins))
 
+        writers_by_reg: dict[int, list[tuple[list[str], str]]] = {r: [] for r in range(R)}
+        for i, ins in enumerate(prog.code):
+            rb = result_bits_by_ins[i]
+            if rb is None:
+                continue
+            dst = 0 if ins.op == "RET" else ins.dst
+            if dst is None:
+                continue
+            dr = int(dst)
+            if 0 <= dr < R:
+                writers_by_reg[dr].append((rb, pc_eq_ins[i]))
         with circuit.stage() as st:
             next_reg = {}
             for r in range(R):
+                writers = writers_by_reg[r]
+                writer_eqs = [w for _, w in writers]
                 for k in range(8):
                     name = f"nreg_{r}_{k}"; st.new(name)
                     next_reg[(r, k)] = name
-                    writer_eqs = []
-                    for i, ins in enumerate(prog.code):
-                        rb = result_bits_by_ins[i]
-                        if rb is None:
-                            continue
-                        dst = 0 if ins.op == "RET" else ins.dst
-                        if dst is None or int(dst) != r:
-                            continue
-                        writer_eqs.append(pc_eq_ins[i])
+                    for rb, w in writers:
                         bit = rb[k]
                         if bit == "const0":
                             continue
                         if bit == "const1":
-                            st.builder.conjunction(name, [(pc_eq_ins[i], False)], coeff=1.0)
+                            st.builder.conjunction(name, [(w, False)], coeff=1.0)
                         else:
-                            st.builder.conjunction(name, [(pc_eq_ins[i], False), (bit, False)], coeff=1.0)
+                            st.builder.conjunction(name, [(w, False), (bit, False)], coeff=1.0)
                     # preserve old value when none of the writers is selected
                     lits = [(reg_bit(r, k), False)] + [(w, True) for w in writer_eqs]
                     st.builder.conjunction(name, lits, coeff=1.0)
@@ -586,10 +618,10 @@ class ProgramCompiler:
         # Determine final hidden size from all pairs allocated by circuit stages.
         pair_count = circuit.next_pair
         self.next_pair = pair_count
-        min_h = max(pair_count * 2, self.S * HEAD_DIM + HEAD_DIM)
+        min_h = max(pair_count * 2, self.S * self.head_dim + self.head_dim)
         # Llama hidden_size must be divisible by head_dim; choose enough pairs.
-        num_heads = max(self.S + 1, (min_h + HEAD_DIM - 1) // HEAD_DIM)
-        H = num_heads * HEAD_DIM
+        num_heads = max(self.S + 1, (min_h + self.head_dim - 1) // self.head_dim)
+        H = num_heads * self.head_dim
         # round pair capacity up to even and ensure all H/2 pairs exist
         circuit.finalize(H)
 
@@ -598,26 +630,23 @@ class ProgramCompiler:
             num_regs=R,
             ram_size=M,
             hidden_size=H,
-            head_dim=HEAD_DIM,
+            head_dim=self.head_dim,
             num_heads=num_heads,
             vocab_size=self.vocab_size,
             embed_pairs=dict(self.embed_pairs),
             embed_pair_count=self.embed_pair_count,
             read_pairs=[list(x) for x in self.read_pairs],
-            clean_bits={},  # populated below
+            signals={},  # populated below
             out_signals=out_signals,
             num_layers=len(circuit.stages),
             max_context_tokens=recency_monotonic_limit(
-                head_dim=HEAD_DIM,
+                head_dim=self.head_dim,
                 rope_theta=ROPE_THETA,
-                recency_pairs=[
-                    (SMALL_RECENCY_PAIR, SMALL_RECENCY_AMP),
-                    (SMALL_COARSE_RECENCY_PAIR, SMALL_COARSE_RECENCY_AMP),
-                ],
+                recency_pairs=self.recency_pairs,
             ),
         )
         # record all available circuit signals for tests/debugging
-        layout.clean_bits = dict(circuit.available)
+        layout.signals = dict(circuit.available)
         # attention projections at final H
         q = torch.zeros(H, H, dtype=torch.float64)
         k = torch.zeros(H, H, dtype=torch.float64)
@@ -625,7 +654,7 @@ class ProgramCompiler:
         o = torch.zeros(H, H, dtype=torch.float64)
         rms = math.sqrt(2.0)
         for spec in self.attention_specs:
-            spec.build(q, k, v, o, hidden_size=H, head_dim=HEAD_DIM, rms=rms)
+            spec.build(q, k, v, o, hidden_size=H, head_dim=self.head_dim, rms=rms)
         attn_weights = {
             "q": q.float(), "k": k.float(), "v": v.float(), "o": o.float(),
         }

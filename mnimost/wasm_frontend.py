@@ -13,9 +13,20 @@ their full 32-bit semantics even though the weight machine itself is byte
 addressed.
 
 Linear memory is mapped through its low byte into the compiler's small RAM
-window (``ram_size`` power-of-two bytes).  Clang's wasm linker places static
-data at page-aligned addresses such as 1024, whose low byte is 0, so the usual
-``--global-base=0`` / small-data C programs map naturally into the window.
+window (``ram_size`` power-of-two bytes, at most 256).  Clang's wasm linker
+places static data at page-aligned addresses such as 1024, whose low byte is 0,
+so the usual ``--global-base=0`` / small-data C programs map naturally into the
+window; addresses above 255 alias modulo the window.
+
+Supported instruction subset: ``local.get/set/tee``, ``global.get/set``,
+``i32.const``, ``i32.eqz/eq/ne/lt/gt/le/ge`` (signed and unsigned),
+``i32.add/sub/mul/and/or/xor/shl/shr_s/shr_u/rotl/rotr``,
+``i32.extend8_s/extend16_s``, ``i32.load/store`` plus 8/16-bit variants,
+``block``/``loop``/``if``/``else``/``end``, ``br``/``br_if``/``return``,
+``select``, ``drop`` and ``nop``.  Not yet lowered: ``div``/``rem``,
+``clz``/``ctz``/``popcnt``, i64/f32/f64 ops, ``call``/``call_indirect``,
+``br_table``, ``memory.size/grow`` and ``unreachable``; these raise
+``WasmError``.
 Host function arguments are passed as the low byte of each i32 parameter (the
 high bytes start zero), and the host return value is the low byte of the i32
 result.
@@ -186,7 +197,7 @@ _SIMPLE_OPS: dict[int, str] = {
 }
 
 
-def _parse_nodes(r: _Reader, stop: set[str]) -> tuple[list[WasmNode], str]:
+def _parse_nodes(r: _Reader) -> tuple[list[WasmNode], str]:
     nodes: list[WasmNode] = []
     while True:
         if r.eof():
@@ -201,7 +212,7 @@ def _parse_nodes(r: _Reader, stop: set[str]) -> tuple[list[WasmNode], str]:
             bt = _parse_blocktype(r)
             if bt is not None:
                 raise WasmError(f"{kind} with result type {bt!r} is not supported")
-            body, term = _parse_nodes(r, {"end"})
+            body, term = _parse_nodes(r)
             if term != "end":
                 raise WasmError("expected end for block/loop")
             nodes.append(WasmNode(kind, body=body))
@@ -210,10 +221,10 @@ def _parse_nodes(r: _Reader, stop: set[str]) -> tuple[list[WasmNode], str]:
             bt = _parse_blocktype(r)
             if bt is not None:
                 raise WasmError("if with result type is not supported")
-            then_body, term = _parse_nodes(r, {"end", "else"})
+            then_body, term = _parse_nodes(r)
             else_body: list[WasmNode] = []
             if term == "else":
-                else_body, term2 = _parse_nodes(r, {"end"})
+                else_body, term2 = _parse_nodes(r)
                 if term2 != "end":
                     raise WasmError("expected end for if")
             elif term != "end":
@@ -322,10 +333,10 @@ def parse_wasm(data: bytes) -> WasmModule:
             for _ in range(n):
                 vt = _VALTYPE.get(sec.byte(), "?")
                 mut = bool(sec.byte())
-                expr_nodes, _ = _parse_nodes(sec, {"end"})
-                val = 0
-                if expr_nodes and expr_nodes[-1].op == "i32.const":
-                    val = int(expr_nodes[-1].imm)
+                expr_nodes, _ = _parse_nodes(sec)
+                if len(expr_nodes) != 1 or expr_nodes[0].op != "i32.const":
+                    raise WasmError("global initializer must be a single i32.const")
+                val = int(expr_nodes[0].imm)
                 mod.globals.append(WasmGlobal(vt, mut, val & 0xFFFFFFFF))
         elif sid == 7:  # export
             n = sec.uleb()
@@ -339,7 +350,7 @@ def parse_wasm(data: bytes) -> WasmModule:
             for _ in range(n):
                 flags = sec.uleb()
                 if flags == 0:
-                    _ = _parse_nodes(sec, {"end"})
+                    _ = _parse_nodes(sec)
                     cnt = sec.uleb()
                     for _ in range(cnt):
                         sec.uleb()
@@ -356,7 +367,7 @@ def parse_wasm(data: bytes) -> WasmModule:
                     cnt = body_r.uleb()
                     vt = _VALTYPE.get(body_r.byte(), "?")
                     locs.extend([vt] * cnt)
-                nodes, term = _parse_nodes(body_r, {"end"})
+                nodes, term = _parse_nodes(body_r)
                 if term != "end":
                     raise WasmError("function body missing end")
                 if not body_r.eof():
@@ -367,10 +378,10 @@ def parse_wasm(data: bytes) -> WasmModule:
             for _ in range(n):
                 flags = sec.uleb()
                 if flags == 0:
-                    expr_nodes, _ = _parse_nodes(sec, {"end"})
-                    off = 0
-                    if expr_nodes and expr_nodes[-1].op == "i32.const":
-                        off = int(expr_nodes[-1].imm) & 0xFFFFFFFF
+                    expr_nodes, _ = _parse_nodes(sec)
+                    if len(expr_nodes) != 1 or expr_nodes[0].op != "i32.const":
+                        raise WasmError("data segment offset must be a single i32.const")
+                    off = int(expr_nodes[0].imm) & 0xFFFFFFFF
                     ln = sec.uleb()
                     mod.data_segments.append((off, sec.bytes(ln)))
                 elif flags == 1:
@@ -435,11 +446,16 @@ class WasmLowerer:
                 need = 4
                 for off, data in module.data_segments:
                     lo = off & 0xFF
-                    need = max(need, lo + len(data))
+                    # IR addresses are 8 bits: the window can never exceed 256.
+                    need = max(need, min(256, lo + len(data)))
                 rs = 1
                 while rs < need:
                     rs *= 2
                 self.ram_size = rs
+        if self.ram_size > 256:
+            raise WasmError(
+                f"RAM window {self.ram_size} bytes exceeds the 8-bit address space (max 256)"
+            )
         if self.ram_size and (self.ram_size & (self.ram_size - 1)):
             raise WasmError("ram_size must be a power of two")
 
@@ -497,7 +513,7 @@ class WasmLowerer:
             self._collect_globals(n.orelse, out)
 
     def _node_uses_memory(self, n: WasmNode) -> bool:
-        if n.op.startswith("i32.load") or n.op.startswith("i32.store") or n.op in ("memory.size", "memory.grow"):
+        if n.op.startswith("i32.load") or n.op.startswith("i32.store"):
             return True
         return any(self._node_uses_memory(c) for c in n.body) or any(self._node_uses_memory(c) for c in n.orelse)
 
@@ -911,6 +927,15 @@ class WasmLowerer:
             self.emit("STORE", None, a, value.regs[k])
 
 
+    def _emit_function_br_return(self) -> None:
+        if self.ftype.results:
+            if not self.stack:
+                raise WasmError("br to function with result but stack is empty")
+            v = self._pop()
+            self.emit("RET", None, v.regs[0])
+        else:
+            self.emit("RET", None, self.c0)
+
     # ----------------------------------------------------- control / dispatch
     def _compile_nodes(self, nodes: list[WasmNode]) -> None:
         for node in nodes:
@@ -957,16 +982,27 @@ class WasmLowerer:
             return
         if op == "br":
             depth = int(node.imm)
-            if depth >= len(self.labels_stack):
+            if depth == len(self.labels_stack):
+                self._emit_function_br_return()
+                return
+            if depth > len(self.labels_stack):
                 raise WasmError(f"br depth {depth} exceeds label stack")
             _, lbl = self.labels_stack[-1 - depth]
             self.jmp(lbl)
             return
         if op == "br_if":
             depth = int(node.imm)
-            if depth >= len(self.labels_stack):
+            if depth > len(self.labels_stack):
                 raise WasmError(f"br_if depth {depth} exceeds label stack")
             cond = self._truthy(self._pop())
+            if depth == len(self.labels_stack):
+                ret_lbl = self.new_label()
+                after_lbl = self.new_label()
+                self.br_if(cond, ret_lbl, after_lbl)
+                self.bind(ret_lbl)
+                self._emit_function_br_return()
+                self.bind(after_lbl)
+                return
             _, lbl = self.labels_stack[-1 - depth]
             self.br_if(cond, lbl, None)
             return

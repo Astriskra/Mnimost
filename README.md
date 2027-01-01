@@ -26,10 +26,21 @@ mnimost run model_dir --args 7 3
 mnimost export-ollama model_dir --name my_prog
 ```
 
+`compile --head-dim 32` selects an optional wider attention head geometry
+(content pairs 14/15, recency pairs 8/10/12) with a ~45.8k-token monotonic
+recency window; head_dim 16 remains the default.  head_dim 32 is restricted to
+`float32` because its worst-case attention q·k bound exceeds the fp16 budget.
+
+`export-ollama` defaults to `--outtype f32` (other GGUF types print a warning
+because they can break exact dual-rail margins), writes
+`PARAMETER num_ctx <max_context_tokens>` from the model metadata, and supports
+either a `.py` converter script or a console-script executable.
+
 `compile` supports a restricted Python subset: `u8` integers, `bool`,
 fixed-size arrays (`a = [0] * N`, `a = [1, 2, 3]`, `a = [v] * N` for a
-positive constant N; initializers are emitted into RAM), `+ - * & | ^`,
-boolean `and`/`or`/`not` with Python truthiness and `True`/`False`,
+positive constant N; initializers are emitted into RAM; rebinding an array to
+a scalar is rejected), `+ - * & | ^`,
+Python operand-returning short-circuit `and`/`or`, exact `not` truthiness, and `True`/`False`,
 shifts by constants, `== != < <= > >=`, `if/elif/else`, `while`, `break`,
 `continue`, `return`, and array `LOAD`/`STORE`. `u8` multiplication is lowered
 to a shift-add loop. `print(...)` call statements are accepted as no-ops;
@@ -58,10 +69,17 @@ oracle raises `IndexError`).
   is monotonic to ~8.1k tokens (~674 cycles at S=12), and `max_context_tokens`
   is written into the model config/meta and enforced by `run_model`.
 - **Machine RAM**: reads are a log2(M)-level MUX tree over the RAM frame slots;
-  writes use per-word write-enable equality and MUX writeback.
+  writes use per-word write-enable equality and MUX writeback. The weight
+  machine is byte-addressed, so `ram_size` is at most 256; float16 is safe for
+  the tested small models, while `float32` is the recommended exact reference
+  dtype for large/deep programs.
 - **Llama stack**: `bias=False` everywhere, unit RMSNorm weights, SiLU SwiGLU
   MLP, HF split-half RoPE (`rotate_half`), eager attention, standard
-  `LlamaForCausalLM` state dict.
+  `LlamaForCausalLM` state dict. RoPE theta is passed via both the 4.x
+  `rope_theta` and 5.x `rope_parameters` config forms, and the synthesized
+  model's `inv_freq` is asserted against the expected geometry before return
+  (avoiding silent version-dependent degradation). BOS/PAD `lm_head` rows get
+  a negative always-on const1 bias so drift cannot select them.
 
 ## Verification
 
@@ -99,11 +117,17 @@ model, tok, layout, circuit, meta = synthesize(prog, dtype="float32")
 `mnimost compile program.wasm -o model_dir [--entry NAME] [--ram-size N]`
 also auto-detects `.wasm` inputs.
 Linear memory maps through its low address bits into the compiler's
-power-of-two RAM window (`ram_size`, inferred from active data segments);
-static data segments are preloaded into the initial frame. Host arguments are
-passed as the low byte of each i32 parameter (high bytes start zero), and the
-return value is the low byte of the i32 result. The weight machine uses a
-16-bit PC, so lowered entry functions can contain up to 65534 IR instructions.
+power-of-two RAM window (`ram_size`, inferred from active data segments,
+capped at **256 bytes** because IR addresses are 8-bit); addresses above 255
+alias modulo the window. Static data segments are preloaded into the initial
+frame. Only a single `i32.const` expression is accepted for data/global
+offsets; other expressions are rejected. Function-level `br`/`br_if` lower to
+returns. Host arguments are passed as the low byte of each i32 parameter (high
+bytes start zero), and the return value is the low byte of the i32 result.
+The weight machine uses a 16-bit PC, so lowered entry functions can contain up
+to 65534 IR instructions. The exact supported wasm opcode subset is documented
+in `mnimost/wasm_frontend.py`; unsupported ops (div/rem, clz/ctz/popcnt, i64,
+calls, br_table, memory.size/grow) raise `WasmError`.
 
 The clang verification test compiles C with
 `clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--global-base=0

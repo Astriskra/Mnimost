@@ -45,8 +45,7 @@ def f(a, b):
 """
     prog = compile_source(src, name="boolops")
     for a, b in [(0, 0), (0, 5), (3, 5), (255, 1)]:
-        tb = int(bool(a)); bb = int(bool(b))
-        exp = ((tb and bb) | (((not tb) & 1) << 1) | ((tb or bb) << 2)) & 0xFF
+        exp = ((a and b) | ((int(not a)) << 1) | ((a or b) << 2)) & 0xFF
         assert execute(prog, [a, b]).return_value == exp
     _machine(prog, [3, 5])
 

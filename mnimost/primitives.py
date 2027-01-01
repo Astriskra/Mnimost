@@ -101,19 +101,19 @@ class MLPBuilder:
 
     def __init__(
         self,
-        hidden_size: int,
+        hidden_size: int | None,
         inputs: Mapping[str, Rail],
         *,
         scale: float = DEFAULT_SCALE,
         rms: float | None = None,
         intermediate_size: int | None = None,
     ) -> None:
-        if hidden_size % 2:
+        if hidden_size is not None and hidden_size % 2:
             raise ValueError("hidden_size must be even for dual-rail encoding")
         self.hidden_size = hidden_size
         self.inputs = dict(inputs)
         self.scale = float(scale)
-        self.rms = float(rms if rms is not None else rms_scale(hidden_size))
+        self.rms = float(rms if rms is not None else (rms_scale(hidden_size) if hidden_size is not None else math.sqrt(2.0)))
         self._units: list[dict] = []
         self._outputs: dict[str, Rail] = {}
         self.intermediate_size = intermediate_size
@@ -122,7 +122,9 @@ class MLPBuilder:
     def output_rail(self, name: str, pair_index: int) -> Rail:
         """Allocate an output pair at pair index ``pair_index``."""
 
-        if not 0 <= pair_index < self.hidden_size // 2:
+        if pair_index < 0:
+            raise ValueError(f"pair index {pair_index} out of range")
+        if self.hidden_size is not None and pair_index >= self.hidden_size // 2:
             raise ValueError(f"pair index {pair_index} out of range")
         rail = Rail(2 * pair_index, 2 * pair_index + 1)
         if name in self._outputs and self._outputs[name] != rail:
@@ -291,6 +293,8 @@ class MLPBuilder:
     def build_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (gate_proj, up_proj, down_proj) with shapes for LlamaMLP."""
 
+        if self.hidden_size is None:
+            raise ValueError("LayeredCircuit.finalize must set hidden_size before build_weights()")
         if not self._units:
             intermediate = max(1, self.intermediate_size or 1)
             z = torch.zeros(intermediate, self.hidden_size)
@@ -397,13 +401,13 @@ class LayeredCircuit:
 
     def __init__(
         self,
-        hidden_size: int,
+        hidden_size: int | None,
         input_signals: Mapping[str, Rail],
         *,
         first_free_pair: int | None = None,
         scale: float = DEFAULT_SCALE,
     ) -> None:
-        if hidden_size % 2:
+        if hidden_size is not None and hidden_size % 2:
             raise ValueError("hidden_size must be even")
         self.hidden_size = hidden_size
         self.scale = float(scale)
@@ -417,7 +421,7 @@ class LayeredCircuit:
         self.stages: list[dict] = []
 
     def stage(self) -> Stage:
-        if self.next_pair >= self.hidden_size // 2:
+        if self.hidden_size is not None and self.next_pair >= self.hidden_size // 2:
             raise ValueError("out of residual dual-rail pairs")
         builder = MLPBuilder(self.hidden_size, self.available, scale=self.scale)
         return Stage(self, builder)
@@ -426,7 +430,16 @@ class LayeredCircuit:
         """Build all stage MLP matrices at the final residual width."""
         if hidden_size is not None:
             self.hidden_size = int(hidden_size)
+        if self.hidden_size is None or self.hidden_size % 2:
+            raise ValueError("finalize requires an even hidden_size")
+        if self.next_pair > self.hidden_size // 2:
+            raise ValueError(
+                f"circuit needs {self.next_pair} dual-rail pairs but hidden_size={self.hidden_size} has {self.hidden_size // 2}"
+            )
         for stg in self.stages:
+            for rail in stg["outputs"].values():
+                if rail.pos // 2 >= self.hidden_size // 2:
+                    raise ValueError(f"output pair {rail.pos // 2} out of range for hidden_size={self.hidden_size}")
             if "gate" in stg:
                 continue
             b: MLPBuilder = stg["builder"]

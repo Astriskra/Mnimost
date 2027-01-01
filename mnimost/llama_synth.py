@@ -13,8 +13,10 @@ from typing import Any
 
 import torch
 
-from .compiler import CompiledLayout, ProgramCompiler, HEAD_DIM
+from .compiler import CompiledLayout, ProgramCompiler, HEAD_DIM, ROPE_THETA, head_dim_geometry
 from .ir import Program
+
+LM_W_FEAT = 32.0
 
 
 def make_tokenizer(slots: int):
@@ -38,10 +40,11 @@ def make_tokenizer(slots: int):
         eos_token="<EOS>",
         pad_token="<PAD>",
         unk_token="<PAD>",
-        add_bos_token=False,
-        add_eos_token=False,
     )
-    # ensure ids match our vocabulary exactly
+    # Keep explicit tokenizer flags for callers; fast tokenizers accept them as
+    # plain attributes even though they are not constructor keyword arguments.
+    tok.add_bos_token = False
+    tok.add_eos_token = False
     return tok, vocab, id_to_token
 
 
@@ -52,7 +55,7 @@ def token_id(slot: int, parity: int, nibble: int) -> int:
 def build_embedding(layout: CompiledLayout, prog: Program) -> torch.Tensor:
     H = layout.hidden_size
     V = layout.vocab_size
-    E = torch.zeros(V, H, dtype=torch.float64)
+    E = torch.zeros(V, H, dtype=torch.float32)
     # All pairs start inactive (0, 1), a valid dual rail.
     E[:, 0::2] = 0.0
     E[:, 1::2] = 1.0
@@ -84,16 +87,16 @@ def build_embedding(layout: CompiledLayout, prog: Program) -> torch.Tensor:
                 set_feature(tid, "target_par", target_par)
                 for b in range(4):
                     set_feature(tid, f"nib{b}", (v >> b) & 1)
-    return E.float()
+    return E
 
 
 def build_lm_head(layout: CompiledLayout) -> torch.Tensor:
     H = layout.hidden_size
     V = layout.vocab_size
     S = layout.num_slots
-    W_FEAT = 32.0
+    W_FEAT = LM_W_FEAT
     W_EOS = W_FEAT * (S + 12)
-    lm = torch.zeros(V, H, dtype=torch.float64)
+    lm = torch.zeros(V, H, dtype=torch.float32)
     rms = math.sqrt(2.0)
     out = layout.out_signals
 
@@ -124,12 +127,78 @@ def build_lm_head(layout: CompiledLayout) -> torch.Tensor:
                 add_signed(tid, out["par"], p, W_FEAT)
                 for b in range(4):
                     add_signed(tid, out[f"nib{b}"], (v >> b) & 1, W_FEAT)
-    # BOS/PAD: zero logits (never selected vs matched tokens).
-    return lm.float()
+    # BOS/PAD must never be argmax.  A zero row is safe in the exact regime,
+    # but can win if drift makes every frame-token logit negative.
+    const1 = layout.embed_pairs["const1"]
+    for tok in (0, 2):
+        lm[tok, const1.pos] += -1.0e4 / rms
+    return lm
 
 
-def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None = None, max_cycles: int = 10_000):
-    compiler = ProgramCompiler(program)
+def _assert_rope_geometry(model, *, head_dim: int = HEAD_DIM, theta: float = ROPE_THETA) -> None:
+    expected = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    rot = getattr(model.model, "rotary_emb", None)
+    if rot is None:  # transformers 4.x keeps it on the attention layer
+        rot = model.model.layers[0].self_attn.rotary_emb
+    actual = rot.inv_freq.detach().float().cpu()
+    if actual.shape != expected.shape or not torch.allclose(actual, expected, rtol=1e-5, atol=1e-8):
+        raise RuntimeError(
+            "RoPE geometry mismatch: the installed transformers ignored rope_theta=1e6 "
+            f"(inv_freq={actual.tolist()}, expected={expected.tolist()})"
+        )
+
+
+def _check_fp16_attention_bounds(head_dim: int, dtype: str) -> None:
+    """Reject float16 head geometries whose worst-case q.k approaches fp16 range."""
+    if dtype == "float16":
+        _, recency = head_dim_geometry(head_dim)
+        content_amp = 50.0
+        bound = 2.0 * content_amp * content_amp + sum(amp * amp for _, amp in recency)
+        if bound > 50000.0:
+            raise ValueError(
+                f"float16 attention q.k bound {bound:.0f} for head_dim={head_dim} is too large; "
+                "use float32 or head_dim 16"
+            )
+
+
+def _check_fp16_logit_bounds(num_slots: int, dtype: str) -> None:
+    """Reject float16 models whose lm_head feature margin can exceed fp16 range."""
+    if dtype == "float16":
+        margin = LM_W_FEAT * (2 * num_slots + 17)
+        if margin > 30000.0:
+            raise ValueError(
+                f"float16 lm_head logit margin {margin:.0f} is too large for {num_slots} slots; "
+                "use float32 or a smaller program"
+            )
+
+
+def _init_rotary_buffers(model, config) -> None:
+    """Reinitialize rotary buffers after meta-device construction."""
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    def make_rotary():
+        try:
+            return LlamaRotaryEmbedding(config=config)
+        except TypeError:
+            return LlamaRotaryEmbedding(config)
+
+    if hasattr(model.model, "rotary_emb"):
+        model.model.rotary_emb = make_rotary()
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        if hasattr(attn, "rotary_emb"):
+            attn.rotary_emb = make_rotary()
+
+
+def synthesize(
+    program: Program,
+    *,
+    dtype: str = "float32",
+    out_dir: str | None = None,
+    max_cycles: int = 10_000,
+    head_dim: int = HEAD_DIM,
+):
+    compiler = ProgramCompiler(program, head_dim=head_dim)
     layout, attn_weights, circuit = compiler.build()
     prog = program
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -147,7 +216,7 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
     if I < 1:
         I = 1
     max_context = max(64, int(layout.max_context_tokens))
-    config = LlamaConfig(
+    config_kwargs = dict(
         vocab_size=layout.vocab_size,
         hidden_size=H,
         intermediate_size=I,
@@ -158,7 +227,6 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         hidden_act="silu",
         max_position_embeddings=max_context,
         rms_norm_eps=1e-6,
-        rope_parameters={"rope_theta": 1_000_000.0, "rope_type": "default"},
         attention_bias=False,
         mlp_bias=False,
         tie_word_embeddings=False,
@@ -169,11 +237,35 @@ def synthesize(program: Program, *, dtype: str = "float32", out_dir: str | None 
         initializer_range=0.02,
         attention_dropout=0.0,
     )
+    try:
+        config = LlamaConfig(
+            **config_kwargs,
+            rope_theta=ROPE_THETA,  # transformers 4.x path
+            rope_parameters={"rope_theta": ROPE_THETA, "rope_type": "default"},  # 5.x path
+        )
+    except TypeError:
+        config = LlamaConfig(**config_kwargs, rope_theta=ROPE_THETA)
     # exact eager attention is the clearest portable reference path
-    config._attn_implementation = "eager"
+    try:
+        config.attn_implementation = "eager"
+    except Exception:
+        config._attn_implementation = "eager"
 
     torch_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
-    model = LlamaForCausalLM(config).to(torch_dtype)
+    _check_fp16_logit_bounds(layout.num_slots, dtype)
+    _check_fp16_attention_bounds(layout.head_dim, dtype)
+    # Construct directly on the meta device and materialize empty storage so we
+    # avoid random initialization of every weight that is immediately replaced.
+    try:
+        with torch.device("meta"):
+            model = LlamaForCausalLM(config)
+        model = model.to_empty(device="cpu")
+        _init_rotary_buffers(model, config)
+        _assert_rope_geometry(model, head_dim=layout.head_dim)  # before .to(dtype): fp16 would loosen the comparison
+    except Exception:
+        model = LlamaForCausalLM(config)
+        _assert_rope_geometry(model, head_dim=layout.head_dim)
+    model = model.to(torch_dtype)
     with torch.no_grad():
         # Embeddings / head / norms
         embedding = build_embedding(layout, prog).to(torch_dtype)
@@ -362,7 +454,8 @@ def run_model(model, tok, meta, args: list[int], *, max_new_tokens: int | None =
     if 1 not in gen:
         raise ValueError(
             f"no EOS after {len(gen)} tokens (budget {budget}); recency is monotonic "
-            f"over {max_context} tokens, i.e. ~{max_context // S} cycles at {S} slots/frame"
+            f"over {max_context} tokens, i.e. ~{max_context // S} cycles at {S} slots/frame; "
+            "if this is unexpected, try --dtype float32"
         )
     frames, cycles, ret = decode_generated(meta, len(prompt), gen)
     return ret, frames, gen
