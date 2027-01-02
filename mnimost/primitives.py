@@ -331,7 +331,37 @@ class MLPBuilder:
                 rail = self._outputs[out_name]
                 down[rail.pos, u] += float(coeff)
                 down[rail.neg, u] += -float(coeff)
+        if intermediate == len(self._units):
+            gate, up, down = merge_duplicate_units(gate, up, down)
         return gate.float(), up.float(), down.float()
+
+
+def merge_duplicate_units(
+    gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collapse SwiGLU units with identical (gate, up) rows.
+
+    A hidden unit contributes ``a_i * down[:, i]`` to the residual, so two
+    units computing the same activation are exactly equivalent to one unit
+    whose down-projection column is the sum of theirs.  The compiler emits
+    many identical conjunctions (one per output bit), so this typically cuts
+    the intermediate size substantially without changing any logit.
+    """
+
+    if gate.shape[0] != up.shape[0] or down.shape[1] != gate.shape[0]:
+        raise ValueError("gate/up/down shapes are inconsistent")
+    groups: dict[tuple, list[int]] = {}
+    for i in range(gate.shape[0]):
+        key = (tuple(gate[i].tolist()), tuple(up[i].tolist()))
+        groups.setdefault(key, []).append(i)
+    if len(groups) == gate.shape[0]:
+        return gate, up, down
+    ids = list(groups.values())
+    return (
+        torch.stack([gate[g[0]] for g in ids]),
+        torch.stack([up[g[0]] for g in ids]),
+        torch.stack([down[:, g].sum(dim=1) for g in ids], dim=1),
+    )
 
 
 class BooleanMLP:
@@ -448,9 +478,74 @@ class LayeredCircuit:
             stg["gate"] = gate
             stg["up"] = up
             stg["down"] = down
-            stg["num_units"] = len(b._units)
+            stg["num_units"] = int(gate.shape[0])
             # drop builder reference so large matrices are not duplicated
             del stg["builder"]
+
+    def _used_signals(self, stage: dict) -> set[str]:
+        """Signals whose residual channels are actually read by a finalized stage.
+
+        Fused-stage scheduling needs the real dependency set: a stage's builder
+        captured *all* signals available at construction time, but only the
+        nonzero columns of ``gate``/``up`` are genuine inputs.
+        """
+
+        if "gate" not in stage:
+            raise ValueError("fused_stages() requires finalize() first")
+        channels: set[int] = set()
+        for mat in (stage["gate"], stage["up"]):
+            nz = torch.nonzero(mat)
+            if nz.numel():
+                channels.update(int(c) for c in nz[:, 1].tolist())
+        return {
+            name for name, rail in stage["inputs"].items()
+            if rail.pos in channels or rail.neg in channels
+        }
+
+    def fused_stages(self) -> list[dict]:
+        """ASAP-schedule independent stages into as few Llama layers as possible.
+
+        A SwiGLU layer computes every hidden unit from the *input* residual, so
+        two stages may share a layer only when the later one does not read any
+        signal the earlier one defines.  Stage matrices have disjoint output
+        pairs, so concatenating their gate/up rows and down columns is exact.
+        Zero-unit stages are dropped (except the first, which anchors layer 0).
+        """
+
+        if any("gate" not in st for st in self.stages):
+            self.finalize()
+        live = [
+            (i, st) for i, st in enumerate(self.stages)
+            if i == 0 or int(st.get("num_units", 0)) > 0
+        ]
+        uses = [self._used_signals(st) for _, st in live]
+        defs = [set(st["outputs"]) for _, st in live]
+        layer_of: list[int] = []
+        for i, (_, st) in enumerate(live):
+            dep_layers = [
+                layer_of[j] for j in range(i) if uses[i] & defs[j]
+            ]
+            layer_of.append(max(dep_layers) + 1 if dep_layers else 0)
+        groups: list[list[tuple[int, dict]]] = []
+        for (orig, st), li in zip(live, layer_of):
+            while len(groups) <= li:
+                groups.append([])
+            groups[li].append((orig, st))
+        fused: list[dict] = []
+        for li, group in enumerate(groups):
+            gate = torch.cat([st["gate"] for _, st in group], dim=0)
+            up = torch.cat([st["up"] for _, st in group], dim=0)
+            down = torch.cat([st["down"] for _, st in group], dim=1)
+            gate, up, down = merge_duplicate_units(gate, up, down)
+            fused.append({
+                "gate": gate,
+                "up": up,
+                "down": down,
+                "num_units": int(gate.shape[0]),
+                "source_stages": [orig for orig, _ in group],
+                "layer": li,
+            })
+        return fused
 
     # Convenience single-gate stage operations
     def gate_and(self, out: str, a: str, b: str) -> str:

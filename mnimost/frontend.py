@@ -106,6 +106,11 @@ class Lowerer:
                 a = self.expr(node.left)
                 b = self.expr(node.right)
                 return self._emit_mul(a, b)
+            if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+                a = self.expr(node.left)
+                d = self._const_divisor(node.right)
+                q, rem = self._emit_divmod_const(a, d)
+                return q if isinstance(node.op, ast.FloorDiv) else rem
             if isinstance(node.op, (ast.RShift, ast.LShift)):
                 if not (isinstance(node.right, ast.Constant) and isinstance(node.right.value, int)
                         and not isinstance(node.right.value, bool)):
@@ -131,6 +136,13 @@ class Lowerer:
             a = self.expr(node.operand)
             r = self.tmp("neg")
             self.code.append(Instr("SUB", r, z, a))
+            return r
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            a = self.expr(node.operand)
+            mask = self.tmp("inv_mask")
+            self.code.append(Instr("CONST", mask, 0xFF))
+            r = self.tmp("inv")
+            self.code.append(Instr("XOR", r, a, mask))  # u8 complement, i.e. ~a & 255
             return r
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             a = self.expr(node.operand)
@@ -264,6 +276,50 @@ class Lowerer:
         self.code[br_exit].c = body_start  # n != 0 -> body
         return acc
 
+    @staticmethod
+    def _const_divisor(node: ast.AST) -> int:
+        if not (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+            and 1 <= int(node.value) <= 255
+        ):
+            raise CompileError("floor division/modulo requires a positive integer constant (1..255)")
+        return int(node.value)
+
+    def _emit_divmod_const(self, a: int, divisor: int) -> tuple[int, int]:
+        """Lower u8 ``a // divisor`` / ``a % divisor`` to repeated subtraction.
+
+        Returns (quotient register, remainder register); the caller picks one.
+        Both are byte-wide like every other value in the weight machine.
+        """
+
+        q = self.tmp("div_q")
+        self.emit(Instr("CONST", q, 0))
+        rem = self.tmp("div_r")
+        self.emit(Instr("MOV", rem, a))
+        d = self.tmp("div_d")
+        self.emit(Instr("CONST", d, divisor))
+        one = self.tmp("div_one")
+        self.emit(Instr("CONST", one, 1))
+        loop_start = len(self.code)
+        lt = self.tmp("div_lt")
+        self.emit(Instr("CMP_LT", lt, rem, d))  # 1 while remainder < divisor
+        br_exit = len(self.code)
+        self.code.append(Instr("BR_IF", None, lt, 0, 0))
+        body_start = len(self.code)
+        nr = self.tmp("div_nr")
+        self.emit(Instr("SUB", nr, rem, d))
+        self.emit(Instr("MOV", rem, nr))
+        nq = self.tmp("div_nq")
+        self.emit(Instr("ADD", nq, q, one))
+        self.emit(Instr("MOV", q, nq))
+        self.emit(Instr("JMP", None, loop_start))
+        exit_pc = len(self.code)
+        self.code[br_exit].b = exit_pc       # rem < divisor -> done
+        self.code[br_exit].c = body_start    # otherwise subtract once more
+        return q, rem
+
     # --------------------------------------------------------------- statements
     def cond(self, node: ast.AST) -> int:
         r = self.expr(node)
@@ -375,11 +431,14 @@ class Lowerer:
             self.code[br].b = body_start              # condition true -> body
             self.code[br].c = else_pc if node.orelse else end_pc  # false -> else/end
             return
+        if isinstance(node, ast.For):
+            self._lower_for(node)
+            return
         if isinstance(node, ast.While):
             if node.orelse:
                 raise CompileError("while-else is not supported")
             loop_start = len(self.code)
-            self.loop_stack.append({"continue": loop_start, "breaks": []})
+            self.loop_stack.append({"continue": loop_start, "continue_sites": [], "breaks": []})
             c = self.cond(node.test)
             br = len(self.code)
             self.code.append(Instr("BR_IF", None, c, 0, 0))
@@ -401,7 +460,12 @@ class Lowerer:
         if isinstance(node, ast.Continue):
             if not self.loop_stack:
                 raise CompileError("continue outside loop")
-            self.emit(Instr("JMP", None, self.loop_stack[-1]["continue"]))
+            loop = self.loop_stack[-1]
+            if loop["continue"] is None:
+                # for-range: increment is emitted after the body, patch later
+                loop["continue_sites"].append(self.emit(Instr("JMP", None, 0)))
+            else:
+                self.emit(Instr("JMP", None, loop["continue"]))
             return
         if isinstance(node, ast.Return):
             if node.value is None:
@@ -412,6 +476,84 @@ class Lowerer:
             self.emit(Instr("RET", None, r))
             return
         raise CompileError(f"unsupported statement {type(node).__name__}")
+
+    def _lower_for(self, node: ast.For) -> None:
+        """Desugar ``for v in range(...)`` into a byte-wide counted loop.
+
+        Bounds are evaluated once into registers (Python semantics), the step
+        must be a positive constant, and increments that wrap the u8 counter
+        terminate the loop instead of cycling forever.  ``continue`` jumps to
+        the increment; ``break`` jumps past the loop.
+        """
+
+        if node.orelse:
+            raise CompileError("for-else is not supported")
+        if not isinstance(node.target, ast.Name):
+            raise CompileError("for target must be a variable name")
+        if node.target.id in self.arrays:
+            raise CompileError(f"for target {node.target.id!r} names an array")
+        it = node.iter
+        if not (
+            isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Name)
+            and it.func.id == "range"
+            and not it.keywords
+            and 1 <= len(it.args) <= 3
+        ):
+            raise CompileError("for loops require range(start, stop[, step])")
+        step = 1
+        if len(it.args) == 3:
+            a3 = it.args[2]
+            if not (
+                isinstance(a3, ast.Constant)
+                and isinstance(a3.value, int)
+                and not isinstance(a3.value, bool)
+                and 1 <= int(a3.value) <= 255
+            ):
+                raise CompileError("range step must be a positive integer constant (1..255)")
+            step = int(a3.value)
+        if len(it.args) == 1:
+            start = self.tmp("range_zero")
+            self.emit(Instr("CONST", start, 0))
+            stop = self.expr(it.args[0])
+        else:
+            start = self.expr(it.args[0])
+            stop = self.expr(it.args[1])
+        var = self.name_to_reg.get(node.target.id)
+        if var is None:
+            var = self.new_reg(node.target.id)
+        self.emit(Instr("MOV", var, start))
+        stop_r = self.tmp("range_stop")
+        self.emit(Instr("MOV", stop_r, stop))
+        step_r = self.tmp("range_step")
+        self.emit(Instr("CONST", step_r, step))
+        loop_start = len(self.code)
+        cond = self.tmp("range_cond")
+        self.emit(Instr("CMP_LT", cond, var, stop_r))
+        br = len(self.code)
+        self.code.append(Instr("BR_IF", None, cond, 0, 0))
+        body_start = len(self.code)
+        self.loop_stack.append({"continue": None, "continue_sites": [], "breaks": []})
+        self.stmts(node.body)
+        loop = self.loop_stack.pop()
+        inc_pc = len(self.code)
+        for idx in loop["continue_sites"]:
+            self.code[idx].a = inc_pc
+        nxt = self.tmp("range_next")
+        self.emit(Instr("ADD", nxt, var, step_r))
+        wrapped = self.tmp("range_wrap")
+        self.emit(Instr("CMP_LT", wrapped, nxt, var))
+        br_wrap = len(self.code)
+        self.code.append(Instr("BR_IF", None, wrapped, 0, 0))
+        self.emit(Instr("MOV", var, nxt))
+        self.emit(Instr("JMP", None, loop_start))
+        end_pc = len(self.code)
+        self.code[br_wrap].b = end_pc
+        self.code[br_wrap].c = br_wrap + 1  # no wrap -> commit the increment
+        for idx in loop["breaks"]:
+            self.code[idx].a = end_pc
+        self.code[br].b = body_start
+        self.code[br].c = end_pc
 
 
 def compile_source(source: str, *, name: str = "program", ram_size: int | None = None) -> Program:

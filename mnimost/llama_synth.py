@@ -225,6 +225,7 @@ def synthesize(
     out_dir: str | None = None,
     max_cycles: int = 10_000,
     head_dim: int = HEAD_DIM,
+    fuse_stages: bool = True,
 ):
     compiler = ProgramCompiler(program, head_dim=head_dim)
     layout, attn_weights, circuit = compiler.build()
@@ -233,13 +234,18 @@ def synthesize(
 
     H = layout.hidden_size
     num_heads = layout.num_heads
-    # Drop zero-unit MLP stages (except index 0, where attention lives).
-    stages = [
-        st for i, st in enumerate(circuit.stages)
-        if i == 0 or int(st.get("num_units", 1)) > 0
-    ]
+    # ASAP-fuse independent circuit stages into Llama layers.  With
+    # fuse_stages=False the raw one-stage-per-layer schedule is kept (useful
+    # for differential debugging of the scheduler itself).
+    if fuse_stages:
+        stages = circuit.fused_stages()
+    else:
+        stages = [
+            dict(st) for i, st in enumerate(circuit.stages)
+            if i == 0 or int(st.get("num_units", 1)) > 0
+        ]
     if not stages:
-        stages = [circuit.stages[0]] if circuit.stages else []
+        stages = [dict(circuit.stages[0])] if circuit.stages else []
     num_layers = len(stages)
     layout.num_layers = num_layers
     # uniform intermediate size = max hidden units across stages
@@ -343,6 +349,8 @@ def synthesize(
         "num_layers": num_layers,
         "num_heads": num_heads,
         "intermediate_size": I,
+        "num_circuit_stages": len(circuit.stages),
+        "fused_stages": [st.get("source_stages", []) for st in stages],
         "vocab_size": layout.vocab_size,
         "dtype": dtype,
         "halt": 0xFFFF,

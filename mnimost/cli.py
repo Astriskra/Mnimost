@@ -41,7 +41,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
     prog = _compile_program(args)
     os.makedirs(args.output, exist_ok=True)
     model, tok, layout, circuit, meta = synthesize(
-        prog, dtype=args.dtype, out_dir=args.output, head_dim=getattr(args, "head_dim", 16)
+        prog, dtype=args.dtype, out_dir=args.output, head_dim=getattr(args, "head_dim", 16),
+        fuse_stages=not getattr(args, "no_fuse", False),
+        max_cycles=getattr(args, "max_cycles", 10_000),
     )
     safe_cycles = layout.max_context_tokens // layout.num_slots if layout.num_slots else 0
     print(
@@ -57,14 +59,22 @@ def cmd_compile(args: argparse.Namespace) -> int:
             f"H={layout.hidden_size} layers={layout.num_layers} "
             f"params={total_params}"
         )
-        for i, st in enumerate(circuit.stages):
+        if getattr(args, "no_fuse", False):
+            printed = [
+                (i, st) for i, st in enumerate(circuit.stages)
+            ]
+        else:
+            printed = [(i, st) for i, st in enumerate(circuit.fused_stages())]
+        for i, st in printed:
             gate = st.get("gate")
             units = int(st.get("num_units", 0)) if "num_units" in st else (int(gate.shape[0]) if gate is not None else 0)
             width = int(gate.shape[1]) if gate is not None else layout.hidden_size
             kept = i == 0 or units > 0
+            src = st.get("source_stages")
+            tag = f" fused_from={src}" if src is not None else ""
             print(
                 f"  stage {i}: units={units} width={width} "
-                f"kept={'yes' if kept else 'no'}"
+                f"kept={'yes' if kept else 'no'}{tag}"
             )
     return 0
 
@@ -97,6 +107,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         dtype=args.dtype,
         head_dim=getattr(args, "head_dim", 16),
         max_cycles=args.max_cycles,
+        compare_trace=not getattr(args, "no_trace_check", False),
+        fuse_stages=not getattr(args, "no_fuse", False),
     )
     if not res.ok:
         print(
@@ -176,6 +188,54 @@ def cmd_export_ollama(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dis(args: argparse.Namespace) -> int:
+    from .ir import format_program
+
+    text = format_program(_compile_program(args))
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"wrote {args.output}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    meta = _load_meta(args.model_dir)
+    cfg_path = os.path.join(args.model_dir, "config.json")
+    cfg = {}
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    fields = [
+        ("name", meta.get("name")),
+        ("dtype", meta.get("dtype")),
+        ("IR instructions", meta.get("program_code_len")),
+        ("slots/frame", meta.get("num_slots")),
+        ("registers", meta.get("num_regs")),
+        ("RAM bytes", meta.get("ram_size")),
+        ("hidden size", meta.get("hidden_size")),
+        ("layers", meta.get("num_layers")),
+        ("circuit stages", meta.get("num_circuit_stages")),
+        ("attention heads", meta.get("num_heads")),
+        ("intermediate size", meta.get("intermediate_size")),
+        ("vocab", meta.get("vocab_size")),
+        ("max context", meta.get("max_context_tokens")),
+        ("max cycles", meta.get("max_cycles")),
+        ("position embeddings", cfg.get("max_position_embeddings")),
+    ]
+    for label, value in fields:
+        if value is not None:
+            print(f"{label:22s}: {value}")
+    fused = meta.get("fused_stages")
+    if fused:
+        print(f"{'stage fusion':22s}: " + " | ".join(
+            "+".join(str(s) for s in group) for group in fused
+        ))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mnimost", description="Compile Python programs into LlamaForCausalLM weights")
     sub = p.add_subparsers(dest="command", required=True)
@@ -189,7 +249,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--head-dim", type=int, choices=[16, 32], default=16,
                    help="attention head dimension (32 extends the safe recency window)")
     c.add_argument("--stats", action="store_true", help="print per-stage unit counts and parameter count")
+    c.add_argument("--no-fuse", action="store_true", help="keep one circuit stage per Llama layer (debug schedule)")
+    c.add_argument("--max-cycles", type=int, default=10_000, help="cycle limit recorded in model metadata")
     c.set_defaults(func=cmd_compile)
+
+    d = sub.add_parser("dis", help="disassemble the CFG IR of a program")
+    d.add_argument("program", help="path to .py or .wasm program")
+    d.add_argument("-o", "--output", default=None, help="write the listing to a file")
+    d.add_argument("--entry", default=None, help="exported wasm function name")
+    d.add_argument("--ram-size", type=int, default=None)
+    d.set_defaults(func=cmd_dis)
+
+    inf = sub.add_parser("info", help="print metadata of a compiled model directory")
+    inf.add_argument("model_dir")
+    inf.set_defaults(func=cmd_info)
 
     r = sub.add_parser("run", help="run a compiled model greedily and print its return value")
     r.add_argument("model_dir")
@@ -209,6 +282,8 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--ram-size", type=int, default=None)
     v.add_argument("--head-dim", type=int, choices=[16, 32], default=16)
     v.add_argument("--max-cycles", type=int, default=100000)
+    v.add_argument("--no-fuse", action="store_true", help="keep one circuit stage per Llama layer")
+    v.add_argument("--no-trace-check", action="store_true", help="compare only the final frame")
     v.set_defaults(func=cmd_verify)
 
     e = sub.add_parser("export-ollama", help="write a Modelfile and optionally convert to GGUF for Ollama")

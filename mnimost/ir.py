@@ -53,6 +53,9 @@ class RunResult:
     memory: list[int]
     trace: list[tuple[int, list[int]]]
     cycles: int
+    # With trace=True: (pc, registers, memory) *after* each executed cycle.
+    # Used by the differential verifier for a full frame-by-frame comparison.
+    states: list[tuple[int, list[int], list[int]]] = field(default_factory=list)
 
 
 
@@ -171,6 +174,41 @@ def allocate_registers(program: Program) -> Program:
     program.reg_names = {r: program.reg_names.get(r, f"r{r}") for r in range(program.num_regs)}
     return program
 
+def format_program(program: Program) -> str:
+    """Human-readable IR listing (one instruction per PC, plus HALT)."""
+
+    lines = [f"; program {program.name}  regs={program.num_regs} inputs={program.num_inputs} "
+             f"ram={program.ram_size} slots={program.num_slots}"]
+    for pc, ins in enumerate(program.code):
+        args = [ins.op]
+        if ins.op == "CONST":
+            args += [f"r{ins.dst}", str(ins.a)]
+        elif ins.op == "MOV":
+            args += [f"r{ins.dst}", f"r{ins.a}"]
+        elif ins.op in ("ADD", "SUB", "AND", "OR", "XOR", "CMP_EQ", "CMP_LT"):
+            args += [f"r{ins.dst}", f"r{ins.a}", f"r{ins.b}"]
+        elif ins.op in ("SHR", "SHL"):
+            args += [f"r{ins.dst}", f"r{ins.a}", str(ins.b)]
+        elif ins.op == "LOAD":
+            args += [f"r{ins.dst}", f"[r{ins.a}]"]
+        elif ins.op == "STORE":
+            args += [f"[r{ins.a}]", f"r{ins.b}"]
+        elif ins.op == "JMP":
+            args += [str(ins.a)]
+        elif ins.op == "BR_IF":
+            args += [f"r{ins.a}", str(ins.b), str(ins.c)]
+        elif ins.op == "RET":
+            args += [f"r{ins.a}"]
+        else:
+            args += [str(x) for x in (ins.dst, ins.a, ins.b, ins.c) if x is not None]
+        lines.append(f"{pc:5d}  {args[0]:<7} " + ", ".join(args[1:]))
+    lines.append(f"{program.halt_pc:5d}  HALT")
+    if program.mem_init:
+        init = ", ".join(f"{k}={v}" for k, v in sorted(program.mem_init.items()))
+        lines.append(f"; mem_init {init}")
+    return "\n".join(lines) + "\n"
+
+
 def execute(
     program: Program,
     args: list[int],
@@ -201,6 +239,7 @@ def execute(
     pc = program.entry
     cycles = 0
     tr: list[tuple[int, list[int]]] = []
+    tr_state: list[tuple[int, list[int], list[int]]] = []
     while pc != program.halt_pc:
         cycles += 1
         if cycles > max_cycles:
@@ -264,9 +303,13 @@ def execute(
             # branch if regs[a] != 0 to b, else c
             pc = int(ins.b) if regs[ins.a] != 0 else int(ins.c)
         elif op == "RET":
-            # return register a
+            # return register a; next PC is the HALT sentinel
             regs[0] = regs[ins.a] & 0xFF
-            break
+            pc = program.halt_pc
         else:
             raise ValueError(f"unknown op {op!r}")
-    return RunResult(return_value=regs[0] & 0xFF, memory=mem, trace=tr, cycles=cycles)
+        if trace:
+            tr_state.append((pc, list(regs), list(mem)))
+    return RunResult(
+        return_value=regs[0] & 0xFF, memory=mem, trace=tr, cycles=cycles, states=tr_state
+    )
